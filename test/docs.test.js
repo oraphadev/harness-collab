@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { invalidLimitMessage, LIMIT_FIELDS } from '../plugin/src/answer-limits.js'
 import { main } from '../plugin/src/cli.js'
 import * as config from '../plugin/src/config.js'
 import { OFFLINE_NOTICE } from '../plugin/src/context.js'
@@ -357,7 +358,7 @@ test('the limits quoted in the docs are the ones in config.js', () => {
   assert.ok(table.length >= 10, `only ${table.length} constants in the table`)
   const names = table.map(([, name]) => name)
   for (const name of Object.keys(config).filter((key) =>
-    /^(?:RESPONDER_MAX|RESPONDER_ESTIMATED|RATE_LIMIT|NEW_MEMBER|MEMBER|MEMBERS|ASK_OUTPUT)_/.test(key),
+    /^(?:RESPONDER_MAX|RESPONDER_ESTIMATED|REFUSALS|NEW_MEMBER|MEMBER|MEMBERS|ASK_OUTPUT)_/.test(key),
   )) {
     assert.ok(names.includes(name), `${name} is not in the table`)
   }
@@ -368,12 +369,11 @@ test('the limits quoted in the docs are the ones in config.js', () => {
   const prose = DOCS.map(read).join('\n')
   /** @type {[RegExp, number][]} */
   const quoted = [
-    [/([\d,]+) questions per peer per hour/g, config.RATE_LIMIT_PER_PEER_PER_HOUR],
+    [/more than ([\d,]+) messages within 10 seconds/g, config.FLOOD_MAX_MESSAGES],
+    [/after ([\d,]+) refusals/g, config.REFUSALS_BEFORE_DROP],
+    [/[Uu]p to ([\d,]+) more questions wait/g, config.RESPONDER_MAX_QUEUED],
+    [/at most ([\d,]+) ms, for the answers/g, config.ASK_TIMEOUT_MAX_MS],
     [/counts as ([\d.]+) USD/g, config.RESPONDER_ESTIMATED_COST_USD],
-    [/([\d,]+) seconds for answers/g, config.ASK_TIMEOUT_MS / 1000],
-    [/about ([\d,]+) seconds at most/g, (config.ASK_TIMEOUT_MS + config.ASK_MARGIN_MS) / 1000],
-    [/within ([\d,]+) s ---/g, config.ASK_TIMEOUT_MS / 1000],
-    [/which is ([\d,]+) seconds at most/g, config.ASK_TIMEOUT_MS / 1000],
     [/how long it waits, ([\d,]+) seconds by default/g, config.CONNECT_WAIT_MS / 1000],
     [/questions over ([\d,]+) characters/g, config.QUESTION_MAX_CHARS],
     [/answers are cut at ([\d,]+) characters/g, config.ANSWER_MAX_CHARS],
@@ -446,11 +446,15 @@ test('the docs quote the offline notice, and what is said about a limit that can
   const text = read('docs/troubleshooting.md')
   assert.ok(text.includes(`\`${OFFLINE_NOTICE}\``))
   assert.ok(read('docs/architecture.md').includes(`\n${OFFLINE_NOTICE}\n`))
-  const warning = quotedIn('status', /'(maxUsdPerHour is [^']+)'/)
-  assert.ok(text.includes(`\n### \`${warning}\`\n`), warning)
-  const detail = quotedIn('doctor', /fail\('(maxUsdPerHour is [^']+)'/)
-  assert.ok(text.includes(`\n- \`${detail}\`: `), detail)
-  assert.ok(text.includes(`\`${quotedIn('doctor', /const LIMIT_FIX = '([^']+)'/)}\``))
+  const declining = quotedIn('status', /`\$\{[^`]*invalidLimitMessage\(field\)\}(; [^`]+)`/)
+  for (const field of /** @type {const} */ (['maxUsdPerHour', 'maxConcurrentAnswers'])) {
+    const problem = invalidLimitMessage(field)
+    assert.ok(text.includes(`\n### \`${problem}${declining}\`\n`), problem)
+    assert.ok(text.includes(`\n- \`${problem}\``), problem)
+  }
+  assert.ok(text.includes(`\`${quotedIn('doctor', /const SPEND_LIMIT_FIX = '([^']+)'/)}\``))
+  const fix = quotedIn('doctor', /`(edit "\$\{field\}" in [^`]+)`/).replace(/\$\{field\}/, 'maxConcurrentAnswers')
+  assert.ok(text.includes(`\`${fix}\``), fix)
   assert.ok(
     text.includes(
       `\n### \`${quotedIn('limit', /`(the limit must be [^,]+),/)
@@ -458,6 +462,23 @@ test('the docs quote the offline notice, and what is said about a limit that can
         .replace(/\$\{MAX_USD_PER_HOUR\}/, '10000')}\`\n`,
     ),
   )
+})
+
+test('every limit and its highest value is in the docs, and nobody is told that there is one by default', () => {
+  for (const field of LIMIT_FIELDS) {
+    for (const doc of ['README.md', 'docs/cli.md']) assert.match(read(doc), new RegExp(`^\\| \`${field}\` \\| `, 'm'))
+    assert.ok(read('docs/protocol.md').includes(`| \`${field}\` | `), field)
+    const [, max] = / from 1 to (\d+)$/.exec(invalidLimitMessage(field)) ?? []
+    if (max === undefined) continue
+    assert.match(read('docs/cli.md'), new RegExp(`^\\| \`${field}\` \\| .* from 1 to ${max}\\.`, 'm'))
+    assert.match(read('docs/troubleshooting.md'), new RegExp(`\`${field}\` [^\`]*from 1 to ${max}\\b`))
+  }
+  const [, before] = /^## Before you link\n([\s\S]*?)^## /m.exec(read('README.md')) ?? []
+  assert.ok(before?.includes('By default, nothing limits what members can make your machine answer'))
+  assert.ok(read('docs/security.md').includes('By default, nothing limits what members can make your machine do.'))
+  for (const field of ['maxConcurrentAnswers', 'maxAnswerSeconds']) {
+    assert.ok(read('docs/security.md').includes(`\n- \`${field}\`, `), field)
+  }
 })
 
 test('the README says that nothing limits spending by default, and every way to set a limit', () => {

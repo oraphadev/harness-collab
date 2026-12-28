@@ -31,16 +31,6 @@ export class ExcludeError extends Error {
   }
 }
 
-/** A `maxUsdPerHour` in the marker that is not a limit, so nobody knows how much its owner meant to allow. */
-export class LimitError extends Error {
-  name = 'LimitError'
-  code = 'LIMIT_INVALID'
-
-  constructor() {
-    super('maxUsdPerHour is not a number greater than 0')
-  }
-}
-
 const withoutDotSlash = (/** @type {string} */ entry) => entry.replace(/^(?:\.\/+)+/, '')
 
 /**
@@ -73,42 +63,6 @@ export function buildResponderSettings({ exclude }) {
   const extra = exclude.map(withoutDotSlash)
   const deny = [...new Set([...DEFAULT_DENY, ...extra])].map((pattern) => `Read(**/${pattern})`)
   return { disableAllHooks: true, permissions: { deny } }
-}
-
-/**
- * @param {{ maxUsdPerHour?: unknown }} marker
- * @returns {number | null} null when there is no limit
- * @throws {LimitError}
- */
-export function spendLimit({ maxUsdPerHour }) {
-  if (maxUsdPerHour === undefined) return null
-  if (typeof maxUsdPerHour !== 'number' || !Number.isFinite(maxUsdPerHour) || maxUsdPerHour <= 0) throw new LimitError()
-  return maxUsdPerHour
-}
-
-/** @param {{ maxUsdPerHour?: unknown }} marker */
-export function hasInvalidLimit(marker) {
-  try {
-    spendLimit(marker)
-    return false
-  } catch {
-    return true
-  }
-}
-
-/**
- * What one run may cost: the rest of the limit, in whole cents. Rounded down, so that it never goes past the limit,
- * but at least one cent, because `claude` needs an amount.
- * @param {{ maxUsdPerHour?: unknown }} marker
- * @param {number} spentUsd what answering has cost in the last hour
- * @returns {number | null} null when there is no limit
- * @throws {LimitError}
- */
-export function remainingBudget(marker, spentUsd) {
-  const limit = spendLimit(marker)
-  if (limit === null) return null
-  // The small addition keeps a fraction such as 57.999999 from losing a cent.
-  return Math.max(Math.floor((limit - spentUsd) * 100 + 1e-6) / 100, 0.01)
 }
 
 /**

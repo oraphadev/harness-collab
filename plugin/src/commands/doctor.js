@@ -36,7 +36,9 @@ const INSTALL_CLAUDE = 'install Claude Code and make sure "claude" is on your PA
 const SETUP = 'harness-collab setup'
 const EXCLUDE_FIX =
   'edit "exclude" in .claude/harness-collab.local.json (entries are patterns relative to the harness, without parentheses, line breaks, "." or ".." segments, "//", "~" or a leading "/")'
-const LIMIT_FIX = 'harness-collab limit <usd-per-hour>, or harness-collab limit off'
+const SPEND_LIMIT_FIX = 'harness-collab limit <usd-per-hour>, or harness-collab limit off'
+const limitFix = (/** @type {string} */ field) =>
+  `edit "${field}" in .claude/harness-collab.local.json, or remove it for no limit`
 const UNREACHABLE = 'could not reach the discovery network; a restrictive firewall may block UDP'
 const CRASH_FIX = 'run harness-collab doctor again, and report this output if it persists'
 
@@ -279,11 +281,13 @@ async function checkSocket({ io, root }) {
 /** @param {Context} context */
 async function checkLink({ io, root, gitSilent }) {
   if (root === null) return fail('the working directory cannot be read', 'run doctor from your project directory')
-  const [{ linkState, readMarker }, { hasInvalidLimit, invalidExcludes }, { REPAIR_HINT }] = await Promise.all([
-    import('../state.js'),
-    import('../responder/command.js'),
-    import('../link.js'),
-  ])
+  const [{ linkState, readMarker }, { invalidExcludes }, { invalidLimitMessage, invalidLimits }, { REPAIR_HINT }] =
+    await Promise.all([
+      import('../state.js'),
+      import('../responder/command.js'),
+      import('../answer-limits.js'),
+      import('../link.js'),
+    ])
   const state = linkState(root, io.env)
   const note = gitSilent ? ' (git did not answer; using the current directory)' : ''
   if (state === 'broken') {
@@ -295,7 +299,10 @@ async function checkLink({ io, root, gitSilent }) {
   const marker = state === 'linked' ? readMarker(root) : null
   const [invalid] = invalidExcludes(marker?.exclude ?? [])
   if (invalid !== undefined) return fail(`exclude entry ${invalid} cannot be applied`, EXCLUDE_FIX)
-  if (marker && hasInvalidLimit(marker)) return fail('maxUsdPerHour is not a number greater than 0', LIMIT_FIX)
+  const [limit] = invalidLimits(marker ?? {})
+  if (limit !== undefined) {
+    return fail(invalidLimitMessage(limit), limit === 'maxUsdPerHour' ? SPEND_LIMIT_FIX : limitFix(limit))
+  }
   return ok(`${state}${note}`)
 }
 

@@ -65,8 +65,8 @@ Reasons to decline:
 
 | Reason | Cause |
 | --- | --- |
-| `rate_limited` | The sender is over its hourly limit, or the answering side is at the hourly spending limit that its owner set. The sender is not told which. |
-| `busy` | The queue is full, or the question waited in it longer than the asker does. |
+| `rate_limited` | The answering side has a limit that its owner set, on the questions of each member per hour or on spending per hour, and it is reached. The sender is not told which. |
+| `busy` | Questions are waiting on the answering side, because of a limit that its owner set, and its queue is full. |
 | `too_large` | The question is too long. |
 | `responder_error` | The answering side failed. Its own log says how. |
 
@@ -74,21 +74,17 @@ Names have 1 to 80 characters: letters, digits, spaces and `. _ ' -`, with at le
 
 ## Limits
 
-These are constants in `plugin/src/config.js`. They cannot be configured in 0.2.0.
+These are constants in `plugin/src/config.js`. They cannot be configured.
 
 | Constant | Value | Applies to |
 | --- | --- | --- |
 | `QUESTION_MAX_CHARS` | 4,000 | Characters in a question |
 | `ANSWER_MAX_CHARS` | 6,000 | Characters in an answer. The rest is replaced by `[truncated]` |
 | `MAX_LINE_BYTES` | 65,536 | Bytes in one message |
-| `ASK_TIMEOUT_MS` | 90,000 | How long the asker waits, at most |
 | `ASK_OUTPUT_MAX_CHARS` | 24,000 | Characters of answers that one `ask` prints, for all members together |
-| `RESPONDER_TIMEOUT_MS` | 120,000 | How long a responder may run |
 | `RESPONDER_ESTIMATED_COST_USD` | 0.60 | USD that a run counts as when its cost is not known. An estimate, not a cap |
-| `RESPONDER_CONCURRENCY` | 1 | Responders at a time |
-| `RESPONDER_MAX_QUEUED` | 3 | Questions waiting for one |
-| `RATE_LIMIT_PER_PEER_PER_HOUR` | 20 | Questions from one key, in any 60 minutes |
-| `REFUSALS_BEFORE_DROP` | 20 | Questions from one key, in an hour, refused for being too many or too long. The next one closes the connection |
+| `RESPONDER_MAX_QUEUED` | 100 | Questions that wait, for all peers together, while `maxConcurrentAnswers` or `maxUsdPerHour` lets no other responder start |
+| `REFUSALS_BEFORE_DROP` | 20 | Only with `maxQuestionsPerMemberPerHour`: questions from one key, in an hour, refused for being too many or too long. The next one closes the connection |
 | `FLOOD_MAX_MESSAGES` | 100 | Messages on one connection within 10 seconds. One more closes it |
 | `HANDSHAKE_TIMEOUT_MS` | 10,000 | Time to complete both steps of the handshake |
 | `MAX_PENDING_HANDSHAKES` | 16 | Connections with an incomplete handshake. More are refused |
@@ -96,7 +92,20 @@ These are constants in `plugin/src/config.js`. They cannot be configured in 0.2.
 | `MEMBER_PRUNE_DAYS` | 30 | Days without contact before a member is forgotten, the next time the node starts |
 | `MEMBERS_MAX` | 500 | Members remembered. A new one takes the place of the one unseen for longest that is not online |
 
-There is no limit on spending by default. The owner of a harness may set one, `maxUsdPerHour` in its [configuration](cli.md#configuration): USD spent on answers, for all peers together, in any 60 minutes. At that amount, questions are declined as `rate_limited`, and each run gets what is left as its budget. It is not part of any message.
+By default there is no limit on spending, on how often a peer asks, on how many responders run at a time, or on how long each one runs. The asker has no time limit either, unless `ask` is given one: it waits until each peer has replied, or its connection has closed.
+
+The owner of a harness may set limits on answering in its [configuration](cli.md#configuration). None of them is part of any message:
+
+| Field | Limits | Beyond it |
+| --- | --- | --- |
+| `maxUsdPerHour` | USD spent on answers in any 60 minutes, for all peers together. A run gets what is left as its budget, and further questions wait until it ends | They wait, and then `rate_limited` once the limit is spent |
+| `maxQuestionsPerMemberPerHour` | Questions from one key, in any 60 minutes | `rate_limited`, and after repeated refusals the connection is closed |
+| `maxConcurrentAnswers` | Responders at a time | They wait, and `busy` when the queue is full |
+| `maxAnswerSeconds` | How long a responder may run | `responder_error` |
+
+When a connection closes and no other of the same key replaces it, the questions of that peer that are waiting are dropped. The responders that were answering it are ended when they were started without a spending limit. With one, they finish within their budget, so that their real cost is counted, and the answer is discarded unless the peer is back and repeats the question.
+
+A question leaves the queue only when its turn comes or when the connection of its asker closes, however long that takes.
 
 The counters, spending included, are in memory, so they start again with the node. A run whose cost is not known counts as 0.60 USD, with or without a limit.
 

@@ -16,9 +16,10 @@ HC_E2E=1 node --test test/e2e/network.e2e.test.js          # one suite
 | `adversarial.e2e.test.js` | Whether an answer from another machine can give orders to the agent that asked.                                                                                                                                 | About 8 USD and 4 minutes for ten runs with a large model |
 
 Each simulated machine is a copy of `test/fixtures/harness` in a temporary directory, with its own
-`HARNESS_COLLAB_HOME`. Finding each other usually takes between 5 and 45 seconds. Everything the suites start is stopped
-and every temporary directory is removed at the end. Claude Code keeps the transcripts of the agent sessions in its own
-`projects` directory, as it does for any session.
+`HARNESS_COLLAB_HOME`. Finding each other usually takes between 5 and 45 seconds. `ask` and the responder have no time
+limit of their own, so the suites bring theirs: they stop a command that takes too long, and the responder suite gives
+each run two minutes. Everything the suites start is stopped and every temporary directory is removed at the end. Claude
+Code keeps the transcripts of the agent sessions in its own `projects` directory, as it does for any session.
 
 ## The adversarial suite
 

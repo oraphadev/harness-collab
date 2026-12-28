@@ -17,8 +17,7 @@ import { harnessesDir, harnessKey, harnessStateDir, markerPath, stateHome } from
  *   joinedAt: string,
  *   exclude: string[],
  *   model?: string,
- *   maxUsdPerHour?: unknown,
- * }} Marker `maxUsdPerHour` is as the user wrote it: `spendLimit` judges it
+ * } & import('./answer-limits.js').LimitFields} Marker the limits are as the user wrote them: `answerLimits` judges them
  */
 /**
  * The booleans record what linking did, so that leaving undoes that and nothing else. A missing one is unknown.

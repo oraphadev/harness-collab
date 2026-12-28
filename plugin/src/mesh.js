@@ -5,16 +5,12 @@
 import { EventEmitter } from 'node:events'
 import {
   ANSWER_CACHE_MS,
-  ASK_TIMEOUT_MS,
   FLOOD_MAX_MESSAGES,
   FLOOD_WINDOW_MS,
   HANDSHAKE_TIMEOUT_MS,
   MAX_PENDING_HANDSHAKES,
   QUESTION_MAX_CHARS,
-  RATE_LIMIT_PER_PEER_PER_HOUR,
   REFUSALS_BEFORE_DROP,
-  RESPONDER_CONCURRENCY,
-  RESPONDER_MAX_QUEUED,
   TOUCH_INTERVAL_MS,
 } from './config.js'
 import { fingerprint } from './identity.js'
@@ -31,7 +27,8 @@ import { isValidOwnerName, newQuestionId } from './protocol.js'
 /**
  * @typedef {{ status: 'answered', body: string, meta: AnswerMeta }
  *   | { status: 'declined', reason: DeclineReason }
- *   | { status: 'timeout' }} Outcome
+ *   | { status: 'left' }
+ *   | { status: 'timeout' }} Outcome a peer that `left` had not replied when its connection closed
  */
 /** @typedef {PeerInfo & Outcome} AskResult */
 
@@ -41,13 +38,22 @@ import { isValidOwnerName, newQuestionId } from './protocol.js'
  * @typedef {{
  *   resend: (key: string, link: PeerLink) => void,
  *   settle: (key: string, outcome: Outcome) => void,
- *   finish: () => void,
+ *   abort: (reason: Error) => void,
  * }} Pending
  */
 
-const HOUR_MS = 3_600_000
 /** The least time between two log entries about connections refused for want of room. */
 const REFUSED_LOG_INTERVAL_MS = 60_000
+
+/** This node stopped while a question of ours was waiting for replies. */
+export class MeshStoppedError extends Error {
+  name = 'MeshStoppedError'
+  code = 'MESH_STOPPED'
+
+  constructor() {
+    super('the mesh stopped before every peer replied')
+  }
+}
 
 /** @param {string} a @param {string} b */
 const compare = (a, b) => (a < b ? -1 : Number(a > b))
@@ -88,13 +94,12 @@ export class PeerMesh extends EventEmitter {
    * @param {import('./members.js').Members} options.members
    * @param {(entry: { event: string, [field: string]: unknown }) => void} [options.log]
    * @param {number} [options.handshakeTimeoutMs]
-   * @param {{ max: number, windowMs: number }} [options.rateLimit] per peer
-   * @param {{ concurrency: number, maxQueued: number }} [options.queue]
-   * @param {number} [options.refusalsBeforeDrop] questions over a limit, per peer, within the window of the rate limit
+   * @param {() => Partial<import('./answer-limits.js').AnswerLimits>} [options.limits] on answering. Asked for each
+   *   time, and by default there are none
+   * @param {number} [options.refusalsBeforeDrop] questions too long or too many, per peer in an hour, when there is a
+   *   limit on them
    * @param {{ max: number, windowMs: number }} [options.flood] messages per connection
    * @param {number} [options.maxPendingHandshakes]
-   * @param {() => number | null} [options.maxUsdPerHour] what answering may cost, for all peers together. Asked for
-   *   each time, and null, the default, is no limit
    * @param {number} [options.touchIntervalMs]
    * @param {number} [options.answerCacheMs]
    * @param {() => number} [options.now] epoch milliseconds, for every limit above except the handshake timeout
@@ -106,12 +111,10 @@ export class PeerMesh extends EventEmitter {
     members,
     log = () => {},
     handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
-    rateLimit = { max: RATE_LIMIT_PER_PEER_PER_HOUR, windowMs: HOUR_MS },
-    queue = { concurrency: RESPONDER_CONCURRENCY, maxQueued: RESPONDER_MAX_QUEUED },
+    limits = () => ({}),
     refusalsBeforeDrop = REFUSALS_BEFORE_DROP,
     flood = { max: FLOOD_MAX_MESSAGES, windowMs: FLOOD_WINDOW_MS },
     maxPendingHandshakes = MAX_PENDING_HANDSHAKES,
-    maxUsdPerHour = () => null,
     touchIntervalMs = TOUCH_INTERVAL_MS,
     answerCacheMs = ANSWER_CACHE_MS,
     now = Date.now,
@@ -131,10 +134,8 @@ export class PeerMesh extends EventEmitter {
     this.#touches = new RateLimiter({ max: 1, windowMs: touchIntervalMs, now })
     this.#refusedLogs = new RateLimiter({ max: 1, windowMs: REFUSED_LOG_INTERVAL_MS, now })
     this.#answering = new Answering({
-      rateLimit,
+      limits,
       refusalsBeforeDrop,
-      queue,
-      spend: { maxUsd: maxUsdPerHour, windowMs: HOUR_MS },
       answerCacheMs,
       now,
       findPeer: (key) => {
@@ -160,7 +161,7 @@ export class PeerMesh extends EventEmitter {
   }
 
   /**
-   * Says bye to every peer and resolves the questions in flight. No event is emitted from the moment it is called.
+   * Says bye to every peer and gives up the questions in flight. No event is emitted from the moment it is called.
    * @param {{ leaving?: boolean }} [options] `leaving` the network for good: the peers forget this harness. Only the
    *   first call counts
    */
@@ -175,7 +176,7 @@ export class PeerMesh extends EventEmitter {
     const bye = leaving ? { t: 'bye', left: true } : { t: 'bye' }
     for (const { link } of this.#peers.values()) link.send(bye)
     this.#peers.clear()
-    for (const question of [...this.#pending.values()]) question.finish()
+    for (const question of [...this.#pending.values()]) question.abort(new MeshStoppedError())
     for (const link of [...this.#links]) link.close()
     await this.#transport.destroy()
   }
@@ -185,7 +186,7 @@ export class PeerMesh extends EventEmitter {
     return [...this.#peers.values()].map((peer) => this.#info(peer))
   }
 
-  /** What answering has cost in the last hour, and what it may cost, or null when there is no limit. */
+  /** What answering has cost in the last hour, and whether that rests on any estimate. */
   spend() {
     return this.#answering.spend()
   }
@@ -196,13 +197,15 @@ export class PeerMesh extends EventEmitter {
   }
 
   /**
-   * Asks every peer online and resolves when each has replied or left, or at `timeoutMs`.
+   * Asks every peer online and resolves when each has replied or left, or at `timeoutMs` if there is one.
+   * When `signal` says that nobody waits for the answers any more, it rejects with the reason, and the question is not
+   * sent again.
    * @param {string} question
-   * @param {{ timeoutMs?: number, id?: string }} [options] `id` for a caller that must know it beforehand
+   * @param {{ id?: string, timeoutMs?: number, signal?: AbortSignal }} [options] `id` for a caller that must know it beforehand
    * @returns {Promise<{ id: string, results: AskResult[] }>} results ordered by name, then fingerprint
-   * @throws {RangeError | TypeError}
+   * @throws {RangeError | TypeError | MeshStoppedError}
    */
-  async ask(question, { timeoutMs = ASK_TIMEOUT_MS, id = newQuestionId() } = {}) {
+  async ask(question, { id = newQuestionId(), timeoutMs, signal } = {}) {
     if (typeof question !== 'string' || question === '') throw new TypeError('the question must be a non-empty string')
     if (question.length > QUESTION_MAX_CHARS) {
       throw new RangeError(`the question is longer than ${QUESTION_MAX_CHARS} characters`)
@@ -214,30 +217,38 @@ export class PeerMesh extends EventEmitter {
     /** @type {Map<string, Outcome>} */
     const outcomes = new Map()
     const message = { t: 'ask', id, body: question }
-    await new Promise((resolve) => {
-      const finish = () => {
-        clearTimeout(timer)
-        this.#pending.delete(id)
-        resolve(undefined)
-      }
-      const timer = setTimeout(finish, timeoutMs)
+    signal?.throwIfAborted()
+    /** @type {NodeJS.Timeout | undefined} */
+    let timer
+    /** @type {() => void} */
+    let giveUp = () => {}
+    const settled = new Promise((resolve, reject) => {
+      if (timeoutMs !== undefined) timer = setTimeout(resolve, timeoutMs)
+      giveUp = () => reject(signal?.reason)
+      signal?.addEventListener('abort', giveUp, { once: true })
       this.#pending.set(id, {
-        finish,
+        abort: reject,
         resend(key, link) {
           if (waiting.has(key)) link.send(message)
         },
         settle(key, outcome) {
           if (!waiting.delete(key)) return
           outcomes.set(key, outcome)
-          if (waiting.size === 0) finish()
+          if (waiting.size === 0) resolve(undefined)
         },
       })
       for (const key of waiting) this.#peers.get(key)?.link.send(message)
     })
-    return {
-      id,
-      results: asked.map((info) => ({ ...info, ...(outcomes.get(info.publicKey) ?? { status: 'timeout' }) })),
+    try {
+      await settled
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', giveUp)
+      this.#pending.delete(id)
     }
+    /** @returns {Outcome} */
+    const outcomeOf = (/** @type {string} */ key) => outcomes.get(key) ?? { status: 'timeout' }
+    return { id, results: asked.map((info) => ({ ...info, ...outcomeOf(info.publicKey) })) }
   }
 
   // Connections
@@ -359,7 +370,8 @@ export class PeerMesh extends EventEmitter {
     const info = this.#info(peer)
     this.#peers.delete(peer.key)
     if (forget) this.#registry(() => this.#members.remove(peer.key), undefined)
-    for (const question of [...this.#pending.values()]) question.settle(peer.key, { status: 'timeout' })
+    for (const question of [...this.#pending.values()]) question.settle(peer.key, { status: 'left' })
+    this.#answering.abandon(peer.key)
     this.#announce('peer-leave', info)
   }
 

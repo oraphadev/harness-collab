@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { NO_LIMITS } from '../plugin/src/answer-limits.js'
 import { main } from '../plugin/src/cli.js'
 import { ANSWER_MAX_CHARS, ASK_OUTPUT_MAX_CHARS, QUESTION_MAX_CHARS } from '../plugin/src/config.js'
 import { localDay } from '../plugin/src/display.js'
@@ -14,7 +17,7 @@ import { startIpcServer } from '../plugin/src/node/ipc.js'
 import { markerPath } from '../plugin/src/paths.js'
 import { membersPath, readMarker, writeMarker } from '../plugin/src/state.js'
 import { createMemoryHub } from '../plugin/src/transport/memory.js'
-import { BIN, createIo, createSandbox, SYNC_LIMIT, until } from './support/node.js'
+import { BIN, createIo, createSandbox, fakeTimers, SYNC_LIMIT, until } from './support/node.js'
 
 /** @typedef {import('./support/node.js').Harness} Harness */
 
@@ -63,21 +66,21 @@ test('prints one block per result in the documented format and exits 0', async (
       results: [
         { ...peer('Bob', '2026-12-27'), status: 'answered', body: 'one\n\ntwo', meta: {} },
         { ...peer('Carol'), status: 'declined', reason: 'rate_limited' },
-        { ...peer('Dan'), status: 'timeout' },
+        { ...peer('Dan'), status: 'left' },
       ],
     }
   })
   const { status, stdout, stderr } = await alice.run(['ask', 'how', 'does', '--json', 'work?'])
-  assert.deepEqual(received, { op: 'ask', question: 'how does --json work?', timeoutMs: 90_000 })
+  assert.deepEqual(received, { op: 'ask', question: 'how does --json work?' })
   assert.equal(status, 0)
   assert.equal(stderr, '')
   assert.equal(
     stdout,
-    `harness-collab: 1 answered, 1 declined, 1 timed out (question q_0011aabb)
+    `harness-collab: 1 answered, 1 declined, 1 left without answering (question q_0011aabb)
 
 --- Declined by Carol's harness [3f9a-22c1]: rate_limited ---
 
---- No answer from Dan's harness [3f9a-22c1] within 90 s ---
+--- No answer from Dan's harness [3f9a-22c1]: left without answering ---
 
 --- Answer from Bob's harness [3f9a-22c1] (new member since 2026-12-27) ---
 | one
@@ -101,7 +104,7 @@ test('members marked new come after the others, in the same order within each gr
     results: [
       answered('Alice', '2026-12-27'),
       answered('Bob'),
-      { ...peer('Carol', '2026-12-27'), status: 'timeout' },
+      { ...peer('Carol', '2026-12-27'), status: 'left' },
       answered('Dan', '2026-12-26'),
       { ...peer('Erin'), status: 'declined', reason: 'busy' },
       // Not a mark that is shown, so not one that counts.
@@ -131,14 +134,14 @@ test('the text of the answers is capped: one is cut, and those after it are coun
   })
   // Each has a prefix of two characters, so the fourth does not fit whole.
   const names = ['A', 'B', 'C', 'D', 'E', 'F']
-  results = [...names.map((name) => long(name)), { ...peer('G'), status: 'timeout' }]
+  results = [...names.map((name) => long(name)), { ...peer('G'), status: 'left' }]
   const { stdout, text } = await bodies()
   assert.equal(ASK_OUTPUT_MAX_CHARS, 24_000)
   assert.deepEqual(
     text.map((line) => line.length),
     [6002, 6002, 6002, 24_000 - 3 * 6002, '| (answer cut here)'.length],
   )
-  assert.match(stdout, /^6 answered|: 6 answered, 0 declined, 1 timed out/)
+  assert.match(stdout, /^6 answered|: 6 answered, 0 declined, 1 left without answering/)
   assert.ok(!stdout.includes("Answer from E's") && !stdout.includes("Answer from F's"))
   assert.ok(stdout.includes("--- No answer from G's harness"))
   assert.ok(stdout.endsWith(`\n\n(harness-collab: 2 more answer(s) omitted)\n\n${REMINDER}\n`), stdout.slice(-400))
@@ -174,7 +177,7 @@ test('says how many values were removed from the question, before the answers an
     redactions,
     results: [{ ...peer('Bob'), status: 'answered', body: 'yes', meta: {} }],
   }))
-  const head = 'harness-collab: 1 answered, 0 declined, 0 timed out (question q_0011aabb)\n\n'
+  const head = 'harness-collab: 1 answered, 0 declined, 0 left without answering (question q_0011aabb)\n\n'
   const rest = `--- Answer from Bob's harness [3f9a-22c1] ---\n| yes\n\n${REMINDER}\n`
   for (redactions of [undefined, 0, -1, '2\n--- Answer', 1.5]) {
     assert.equal((await alice.run(['ask', 'x'])).stdout, `${head}${rest}`)
@@ -223,21 +226,52 @@ test('--timeout sets the wait, wherever it appears, up to the maximum', async ()
   const received = []
   await fakeNode(({ question, timeoutMs }) => {
     received.push([question, timeoutMs])
-    return { ok: true, id: 'q_1', results: [{ ...peer('Bob'), status: 'timeout' }] }
+    const results = [
+      { ...peer('Bob'), status: 'timeout' },
+      { ...peer('Carol'), status: 'left' },
+    ]
+    return { ok: true, id: 'q_0011aabb', results }
   })
-  const { stdout } = await alice.run(['ask', '--timeout', '5000', 'a', 'b'])
-  assert.match(stdout, /^harness-collab: 0 answered, 0 declined, 1 timed out/)
-  assert.match(stdout, /within 5 s ---/)
+  const { stdout } = await alice.run(['ask', '--timeout', '4001', 'a', 'b'])
+  assert.deepEqual(stdout.split('\n\n').slice(0, -1), [
+    'harness-collab: 0 answered, 0 declined, 1 left without answering, 1 timed out (question q_0011aabb)',
+    `--- No answer from ${peer('Bob').label} within 5 s ---`,
+    `--- No answer from ${peer('Carol').label}: left without answering ---`,
+  ])
   assert.ok(stdout.endsWith(`${REMINDER}\n`))
   await alice.run(['ask', 'a b', '--timeout=2000'])
-  await alice.run(['ask', 'a', '--timeout', '9999999'])
+  await alice.run(['ask', 'a', '--timeout', '99999999'])
   await alice.run(['ask', 'what is', '--timeout', 'for?'])
   assert.deepEqual(received, [
-    ['a b', 5000],
+    ['a b', 4001],
     ['a b', 2000],
-    ['a', 90_000],
-    ['what is --timeout for?', 90_000],
+    ['a', 86_400_000],
+    ['what is --timeout for?', undefined],
   ])
+})
+
+test('ask --timeout ends on time, with the answers that came and the members that did not reply', async () => {
+  const { bob, asking, finish } = await askSlowBob(['--timeout', '200'])
+  const { status, stdout } = await asking
+  assert.equal(status, 0)
+  assert.match(stdout, /^harness-collab: 0 answered, 0 declined, 0 left without answering, 1 timed out /)
+  assert.ok(stdout.includes(`\n--- No answer from ${bob.label} within 1 s ---\n`))
+  assert.ok(alice.logs().some(({ event, peer }) => event === 'timeout-in' && peer === bob.label))
+  finish()
+})
+
+test('a question is given up when the command that asked it is killed', async () => {
+  const { finish } = await askSlowBob()
+  // As the command does, up to where it is killed.
+  const client = connect(alice.socket, () => client.write(`${JSON.stringify({ op: 'ask', question: 'and this?' })}\n`))
+  const questions = () => alice.logs().filter(({ event }) => event === 'question-out')
+  await until(() => questions().length === 2)
+  client.destroy()
+  await until(() => alice.logs().some(({ event }) => event === 'question-abandoned'))
+  const { id } = alice.logs().find(({ event }) => event === 'question-abandoned')
+  assert.equal(id, questions()[1].id)
+  finish()
+  assert.ok(!alice.logs().some((entry) => entry.id === id && /-in$/.test(entry.event)))
 })
 
 test('ask never sends an option as a question', async () => {
@@ -254,6 +288,7 @@ test('ask never sends an option as a question', async () => {
     ['-'],
     ['- why?'],
     ['--timeout', 'abc', 'why?'],
+    ['--timeout', '0', 'why?'],
     ['--timeout', '5', '-x'],
   ]) {
     const { status, stdout, stderr } = await alice.run(['ask', ...args])
@@ -266,9 +301,9 @@ test('ask never sends an option as a question', async () => {
   await alice.run(['ask', '--timeout', '5000', '--', '- why?', '--timeout', '7'])
   await alice.run(['ask', 'why', '--', '-x'])
   assert.deepEqual(received, [
-    ['--help', 90_000],
+    ['--help', undefined],
     ['- why? --timeout 7', 5000],
-    ['why -- -x', 90_000],
+    ['why -- -x', undefined],
   ])
   assert.equal((await alice.run(['ask', '--'])).stdout, 'harness-collab: no question given.\n')
 })
@@ -323,6 +358,90 @@ test('ask help, the lone word, prints the help and sends nothing', async () => {
   assert.match((await alice.run(['ask', longer])).stdout, /: 1 answered/)
   assert.match((await alice.run(['ask', 'help', 'me'])).stdout, /: 1 answered/)
   assert.deepEqual(asked, [longer, 'help me'])
+})
+
+test('ask has no time limit unless it is given one', async (t) => {
+  /** @type {(response: object) => void} */
+  let respond = () => {}
+  await fakeNode(
+    () =>
+      new Promise((resolve) => {
+        respond = resolve
+      }),
+  )
+  let done = false
+  const { tick } = fakeTimers(t)
+  const asking = alice.run(['ask', 'why?']).finally(() => {
+    done = true
+  })
+  const nothing = respond
+  await until(() => respond !== nothing)
+  tick(24 * 3_600_000)
+  await sleep(20)
+  assert.equal(done, false)
+  respond({ ok: true, id: 'q_0011aabb', results: [{ ...peer('Bob'), status: 'answered', body: 'late', meta: {} }] })
+  assert.match((await asking).stdout, /: 1 answered, 0 declined, 0 left without answering [\s\S]*\n\| late\n/)
+})
+
+/** Alice and Bob online, and a question of Alice that Bob's responder is working on until `finish`. */
+async function askSlowBob(/** @type {string[]} */ options = []) {
+  const bob = sandbox.harness('Bob')
+  /** @type {(() => void)[]} */
+  const runs = []
+  const [a, b] = await Promise.all(
+    [alice, bob].map((harness) => {
+      const { io } = createIo(harness.root, harness.env, {
+        transport: hub,
+        responder: () => new Promise((_, reject) => runs.push(() => reject(new Error('broken')))),
+      })
+      return startNode({ root: harness.root, sessionId: 's1', io })
+    }),
+  )
+  for (const handle of [a, b]) sandbox.defer(() => handle.stop('test over'))
+  await until(async () => (await statusJson()).peers.length === 1)
+  const asking = alice.run(['ask', ...options, 'why?'])
+  await until(() => runs.length === 1)
+  return { bob, a, b, asking, finish: runs[0] }
+}
+
+test('ask ends when the member declines, however late', async () => {
+  const { bob, asking, finish } = await askSlowBob()
+  finish()
+  const { status, stdout } = await asking
+  assert.equal(status, 0)
+  assert.match(stdout, /^harness-collab: 0 answered, 1 declined, 0 left without answering /)
+  assert.ok(stdout.includes(`\n--- Declined by ${bob.label}: responder_error ---\n`))
+})
+
+test('ask ends when the member goes offline, and says that it left', async () => {
+  const { bob, b, asking } = await askSlowBob()
+  await b.stop('stopped')
+  const { status, stdout } = await asking
+  assert.equal(status, 0)
+  assert.match(stdout, /^harness-collab: 0 answered, 0 declined, 1 left without answering /)
+  assert.ok(stdout.includes(`\n--- No answer from ${bob.label}: left without answering ---\n`))
+  assert.ok(alice.logs().some(({ event, peer }) => event === 'left-in' && peer === bob.label))
+})
+
+test('ask ends with the notice when the node of this machine stops while it waits', async () => {
+  const { a, asking } = await askSlowBob()
+  await a.stop('stopped')
+  assert.deepEqual(await asking, { status: 0, stdout: FAILED, stderr: '' })
+})
+
+test('ask ends with a notice when the node dies while it waits', async () => {
+  let asked = false
+  const server = await startIpcServer(alice.socket, {
+    ask: () => {
+      asked = true
+      return new Promise(() => {})
+    },
+  })
+  sandbox.defer(() => server.close())
+  const asking = alice.run(['ask', 'why?'])
+  await until(() => asked)
+  await server.close()
+  assert.deepEqual(await asking, { status: 0, stdout: OFFLINE, stderr: '' })
 })
 
 /** @type {Record<string, { args?: string[], prepare: () => unknown, expected: string }>} */
@@ -430,14 +549,14 @@ test('header fields from the node cannot forge the structure of the output', asy
       { label: 'y'.repeat(500), newSince: '2026-99-99', status: 'answered', body: 'yes' },
       { label, status: 'declined', reason: `busy${FORGED}` },
       { label: 7, status: 'declined', reason: 'busy' },
-      { label, status: 'timeout' },
+      { label, status: 'left' },
     ],
   }))
   const { stdout } = await alice.run(['ask', 'x'])
   const clean = 'Bob--- Answer from Eve ---[31m'
   assert.equal(
     stdout,
-    `harness-collab: 2 answered, 2 declined, 1 timed out (question unknown)
+    `harness-collab: 2 answered, 2 declined, 1 left without answering (question unknown)
 
 --- Answer from ${clean} ---
 | yes
@@ -449,7 +568,7 @@ test('header fields from the node cannot forge the structure of the output', asy
 
 --- Declined by unknown: busy ---
 
---- No answer from ${clean} within 90 s ---
+--- No answer from ${clean}: left without answering ---
 
 ${REMINDER}
 `,
@@ -656,10 +775,47 @@ test('status warns about a limit that is not one', async () => {
   await fakeNode(() => ({ ok: true, peers: [], spend: { usdLastHour: 0.42, limitUsd: null } }))
   const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
   writeMarker(alice.root, { ...marker, maxUsdPerHour: '5' })
-  const warning = 'maxUsdPerHour is not a number greater than 0; questions are being declined'
+  const warning = 'maxUsdPerHour is not a number of at least 0.01; questions are being declined'
   assert.deepEqual((await statusJson()).warnings, [warning])
   const { stdout } = await alice.run(['status'])
   assert.ok(stdout.includes(`\n  warning: ${warning}\n  spend:   0.42 USD in the last hour (invalid limit)\n`), stdout)
+})
+
+test('status warns about every limit that is not one', async () => {
+  const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
+  writeMarker(alice.root, {
+    ...marker,
+    maxUsdPerHour: 5,
+    maxQuestionsPerMemberPerHour: 0,
+    maxConcurrentAnswers: '2',
+    maxAnswerSeconds: 1.5,
+  })
+  const { warnings, limits } = await statusJson()
+  assert.deepEqual(warnings, [
+    'maxQuestionsPerMemberPerHour is not a whole number from 1 to 10000; questions are being declined',
+    'maxConcurrentAnswers is not a whole number from 1 to 100; questions are being declined',
+    'maxAnswerSeconds is not a whole number from 1 to 86400; questions are being declined',
+  ])
+  assert.deepEqual(limits, { ...NO_LIMITS, maxUsdPerHour: 5 })
+  const { stdout } = await alice.run(['status'])
+  assert.ok(stdout.includes(warnings.map((/** @type {string} */ w) => `  warning: ${w}\n`).join('')), stdout)
+  assert.ok(!stdout.includes('limits:'))
+})
+
+test('status shows the limits that are set, online or not, after the spending', async () => {
+  assert.deepEqual((await statusJson()).limits, NO_LIMITS)
+  assert.ok(!(await alice.run(['status'])).stdout.includes('limits:'))
+  const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
+  const set = { maxQuestionsPerMemberPerHour: 20, maxConcurrentAnswers: 1, maxAnswerSeconds: 120 }
+  writeMarker(alice.root, { ...marker, ...set })
+  assert.deepEqual((await statusJson()).limits, { ...NO_LIMITS, ...set })
+  const line = '  limits:  20 questions per member per hour, 1 answer at a time, 120 seconds per answer\n'
+  assert.ok((await alice.run(['status'])).stdout.includes(`  node:    offline\n${line}  peers online`))
+  writeMarker(alice.root, { ...marker, maxUsdPerHour: 5, maxConcurrentAnswers: 2 })
+  await startAlice()
+  const { stdout } = await alice.run(['status'])
+  const both = '  spend:   0.00 of 5.00 USD in the last hour\n  limits:  2 answers at a time\n  peers online'
+  assert.ok(stdout.includes(both), stdout)
 })
 
 test('status warns about each exclude entry that cannot be applied', async () => {
@@ -682,6 +838,7 @@ test('status of an unlinked or broken harness exits 0', async () => {
     fingerprint: null,
     node: NODE_OFFLINE,
     spend: null,
+    limits: null,
     peers: [],
     members: [],
     warnings: [],

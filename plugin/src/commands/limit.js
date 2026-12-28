@@ -1,12 +1,13 @@
 import { parseArgs } from 'node:util'
 
-export const summary = 'Show, set or remove the limit on what answering may cost per hour'
+export const summary = 'Show the limits on answering, or set or remove the one on what it may cost per hour'
 
 export const usage = 'usage: harness-collab limit [<usd-per-hour> | off]'
 /** @type {import('../cli.js').Command['parameters']} */
 export const parameters = [
   ['<usd-per-hour>', 'The most that answering may cost in any 60 minutes, in USD, such as 5 or 2.50'],
-  ['off', 'Remove the limit'],
+  ['off', 'Remove that limit'],
+  ['(none)', 'Show all the limits. The others are set in .claude/harness-collab.local.json'],
 ]
 /** More than anyone means to allow: probably a slip of the keyboard. */
 const MAX_USD_PER_HOUR = 10_000
@@ -24,7 +25,7 @@ function parseAmount(text) {
 }
 
 /**
- * Only edits the marker, which the node reads again for each question. So it does not matter whether one is online.
+ * Only reads or edits the marker, which the node reads again for each question. So it does not matter whether one is online.
  *
  * @param {string[]} args
  * @param {import('../cli.js').Io} io
@@ -48,15 +49,14 @@ export async function run(args, io) {
   const usd = wanted === undefined || wanted === 'off' ? null : parseAmount(wanted)
   if (usd === null && wanted !== undefined && wanted !== 'off') return misuse(RULE)
 
-  const [{ BROKEN_LINK, NOT_LINKED }, paths, state, { hasInvalidLimit, spendLimit }, { rewrite }, { displayUsd }] =
-    await Promise.all([
-      import('../link.js'),
-      import('../paths.js'),
-      import('../state.js'),
-      import('../responder/command.js'),
-      import('../project-files.js'),
-      import('../display.js'),
-    ])
+  const [{ BROKEN_LINK, NOT_LINKED }, paths, state, limiting, { rewrite }, { displayUsd }] = await Promise.all([
+    import('../link.js'),
+    import('../paths.js'),
+    import('../state.js'),
+    import('../answer-limits.js'),
+    import('../project-files.js'),
+    import('../display.js'),
+  ])
   /** @param {number | null} limit */
   const report = (limit) =>
     limit === null
@@ -75,13 +75,22 @@ export async function run(args, io) {
     return 1
   }
   if (wanted === undefined) {
-    if (hasInvalidLimit(marker)) {
-      io.stderr.write(
-        `maxUsdPerHour in .claude/harness-collab.local.json is not a number greater than 0; questions are being declined\n`,
-      )
-      return 1
+    const invalid = limiting.invalidLimits(marker)
+    for (const field of invalid) {
+      const problem = limiting.invalidLimitMessage(field)
+      io.stderr.write(`.claude/harness-collab.local.json: ${problem}; questions are being declined\n`)
     }
-    io.stdout.write(report(spendLimit(marker)))
+    // Not the others: while one is invalid, none of them is what the node applies.
+    if (invalid.length > 0) return 1
+    const limits = limiting.usableLimits(marker)
+    const describe = {
+      ...limiting.describeLimit,
+      maxUsdPerHour: (/** @type {number} */ usd) => `${displayUsd(usd)} USD per hour`,
+    }
+    for (const field of limiting.LIMIT_FIELDS) {
+      const value = limits[field]
+      io.stdout.write(`${field}: ${value === null ? 'no limit' : describe[field](value)}\n`)
+    }
     return 0
   }
   const { maxUsdPerHour, ...rest } = marker

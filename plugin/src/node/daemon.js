@@ -3,14 +3,14 @@
  * that session, so it is silent on stdout and always leaves nothing behind.
  */
 import { spawn } from 'node:child_process'
+import { answerLimits, NO_LIMITS, usableLimits } from '../answer-limits.js'
 import { deriveKeys, parseInvite } from '../invite.js'
 import { BROKEN_LINK, NOT_LINKED } from '../link.js'
 import { appendLog } from '../log.js'
 import { Members } from '../members.js'
 import { PeerMesh } from '../mesh.js'
 import { harnessKey, socketPath } from '../paths.js'
-import { spendLimit } from '../responder/command.js'
-import { runResponder } from '../responder/run.js'
+import { killGroup, runResponder } from '../responder/run.js'
 import { linkState, membersPath, readMarker, readSecrets } from '../state.js'
 import { loadTransport } from '../transport/index.js'
 import { isAlive, readAncestors } from './ancestors.js'
@@ -22,7 +22,7 @@ import { acquireLock } from './lock.js'
 const SHUTDOWN_LIMIT_MS = 5000
 /** How long the network may take to close. With the rest of the shutdown, it stays under the limit. */
 const MESH_STOP_LIMIT_MS = 3000
-/** How long the processes of a responder have to end after SIGTERM. */
+/** How long `claude` has to end after SIGTERM. What it started is killed as soon as it has ended, or after this. */
 const CHILD_GRACE_MS = 1000
 /** How long anything left open may keep the process alive after an orderly shutdown. */
 const EXIT_GRACE_MS = 250
@@ -71,36 +71,54 @@ function loadLink(root, key, env) {
 }
 
 /**
- * The limit as it is on disk now, so that a change applies to the next question.
+ * The limits as they are on disk now, so that a change applies to the next question.
  * @param {string} root
- * @returns {number | null} null when there is none, and when it cannot be told: the answerer then declines
+ * @throws {Error | import('../answer-limits.js').LimitError} when they cannot be told
  */
-function currentLimit(root) {
+function currentLimits(root) {
+  const marker = readMarker(root)
+  if (!marker) throw new Error('the marker is missing')
+  return answerLimits(marker)
+}
+
+/** The spending limit to show, or null when there is none that can be used. @param {string} root */
+function shownSpendLimit(root) {
   try {
-    return spendLimit(readMarker(root) ?? {})
+    return usableLimits(readMarker(root) ?? NO_LIMITS).maxUsdPerHour
   } catch {
     return null
   }
 }
 
-/** Spawns processes and can end the ones still running: the responder's would outlive the node. */
+/**
+ * Spawns processes, each in a process group of its own, and can end the ones still running with all they started: the
+ * responder's would outlive the node.
+ */
 function createSpawner() {
   /** @type {Set<import('node:child_process').ChildProcess>} */
   const running = new Set()
   let ending = false
   const spawnFn = /** @type {typeof spawn} */ (
-    (/** @type {Parameters<typeof spawn>} */ ...args) => {
+    (
+      /** @type {string} */ command,
+      /** @type {string[]} */ args,
+      /** @type {import('node:child_process').SpawnOptions} */ options,
+    ) => {
       if (ending) throw new Error('the node is stopping')
-      const child = spawn(...args)
+      const child = spawn(command, args, { ...options, detached: true })
       running.add(child)
-      child.once('error', () => running.delete(child))
-      child.once('exit', () => running.delete(child))
+      const forget = () => {
+        // After the first signal, what it started may still be there for the second.
+        if (!ending) running.delete(child)
+      }
+      child.once('error', forget)
+      child.once('exit', forget)
       return child
     }
   )
   const killAll = (/** @type {NodeJS.Signals} */ signal) => {
     ending = true
-    for (const child of running) child.kill(signal)
+    for (const child of running) killGroup(child, signal)
   }
   return {
     spawnFn,
@@ -180,7 +198,7 @@ function createNode({ root, sessionId, transportName = 'hyperswarm', io, ancesto
         network,
         owner: marker.owner.name,
         peers: mesh?.peers() ?? [],
-        spend: mesh?.spend() ?? { usdLastHour: 0, limitUsd: currentLimit(root), estimated: false },
+        spend: { usdLastHour: 0, estimated: false, ...mesh?.spend(), limitUsd: shownSpendLimit(root) },
       }),
       stop(request) {
         // After the response.
@@ -206,7 +224,7 @@ function createNode({ root, sessionId, transportName = 'hyperswarm', io, ancesto
       authKey,
       ownerName: marker.owner.name,
       members,
-      maxUsdPerHour: () => currentLimit(root),
+      limits: () => currentLimits(root),
       log: (entry) => log(entry.event === 'question-declined' ? { ...entry, event: 'decline-out' } : entry),
     })
     mesh.on('peer-join', (peer, { isNew }) => log({ event: 'peer-join', peer: peer.label, isNew }))

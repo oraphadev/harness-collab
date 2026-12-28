@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Changed
+
+- By default nothing limits answering any more. Your harness no longer allows only a number of questions per member per hour, no longer writes one answer at a time, and no longer stops an answer that takes long. Each question starts its answer at once. Every one of these limits is now an option that you can set.
+- `harness-collab ask` waits without a time limit. It ends when every member who was online has answered, declined or gone offline. With `--timeout <ms>` it stops after that long, which can now be more than 90 seconds.
+- A member who goes offline before answering is shown as `left without answering`. Only with `--timeout` can a member be shown as `timed out`.
+- If your own node stops while `ask` waits, `ask` prints one line that says it could not consult the network, and your agent goes on.
+- When the member who asked goes offline, your machine drops their questions that were waiting, and stops writing the answers for them. With a spending limit, an answer that was begun is finished instead, so that its real cost is counted.
+- With a spending limit, each answer is given what is left of it, so further questions wait until that answer is finished. They are declined only when the limit has really been spent.
+- A question that waits is no longer declined for having waited too long, and up to 100 can wait instead of 3.
+- `harness-collab limit` without an argument prints all four limits.
+- A `maxUsdPerHour` below 0.01, written by hand, is not valid any more: no answer can be given less.
+- When an answer ends or is stopped, everything that `claude` started for it is stopped too, for example when `claude` is a wrapper script.
+- Update every machine of your network, and open new sessions after that. A teammate on an earlier version still gives up after 90 seconds, and still has the old limits. Your machine does not know that: it finishes the answers they no longer wait for, and also begins those that were waiting, at your cost.
+
+### Added
+
+- `maxQuestionsPerMemberPerHour`, `maxConcurrentAnswers` and `maxAnswerSeconds`, next to `maxUsdPerHour` in `.claude/harness-collab.local.json`. They apply from the next question, with no restart. If one of them is not valid, your harness declines every new question until you fix it, and `status` and `doctor` say so.
+- `harness-collab status` shows the limits that are set. In `--json` they are in `limits`.
+
 ## [0.2.0] - 2026-12-28
 
 ### Changed
@@ -46,5 +67,6 @@ First release.
 - An invite code cannot be rotated, and a member cannot be removed from a network.
 - Windows is not supported.
 
+[0.3.0]: https://github.com/oraphadev/harness-collab/releases/tag/harness-collab--v0.3.0
 [0.2.0]: https://github.com/oraphadev/harness-collab/releases/tag/harness-collab--v0.2.0
 [0.1.0]: https://github.com/oraphadev/harness-collab/releases/tag/harness-collab--v0.1.0

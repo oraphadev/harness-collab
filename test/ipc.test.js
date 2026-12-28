@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import { ipcRequest, startIpcServer } from '../plugin/src/node/ipc.js'
-import { createSandbox, until } from './support/node.js'
+import { createSandbox, fakeTimers, until } from './support/node.js'
 
 /** @type {string} */
 let base
@@ -117,6 +117,22 @@ test('a server that never responds is a TIMEOUT, and one that hangs up is OFFLIN
   await assert.rejects(request({ op: 'status' }, 50), { code: 'TIMEOUT' })
   hangUp = true
   await assert.rejects(request({ op: 'status' }), { code: 'OFFLINE' })
+})
+
+test('a request without a time limit waits for its response, and ends when the server closes', async (t) => {
+  /** @type {((response: object) => void)[]} */
+  const respond = []
+  const server = await serve({ ask: () => new Promise((resolve) => respond.push(resolve)) })
+  const { tick } = fakeTimers(t)
+  const first = ipcRequest(path, { op: 'ask' }, { timeoutMs: null })
+  const second = ipcRequest(path, { op: 'ask' }, { timeoutMs: null })
+  const cut = assert.rejects(second, { code: 'OFFLINE' })
+  await until(() => respond.length === 2)
+  tick(24 * 3_600_000)
+  respond[0]({ ok: true })
+  assert.deepEqual(await first, { ok: true })
+  await server.close()
+  await cut
 })
 
 test('bad requests and failing handlers get an error and leave the server up', async () => {

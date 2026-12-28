@@ -1,15 +1,17 @@
 /** Answers one remote question with a headless, read-only `claude`, and filters what it says. */
 import { spawn } from 'node:child_process'
-import { RESPONDER_MODEL, RESPONDER_TIMEOUT_MS } from '../config.js'
+import { RESPONDER_MODEL } from '../config.js'
 import { redact } from '../redact.js'
-import { autoMemoryDir, buildResponderArgs, buildResponderSettings, remainingBudget } from './command.js'
+import { autoMemoryDir, buildResponderArgs, buildResponderSettings } from './command.js'
 import { buildResponderPrompt } from './prompt.js'
 
 const MAX_STDOUT_BYTES = 1024 * 1024
 const MAX_DETAIL_CHARS = 1000
 const KILL_GRACE_MS = 2000
+/** How long the output of a process that has exited may stay open: something that left its process group can hold it. */
+const OUTPUT_GRACE_MS = 1000
 
-/** @typedef {'SPAWN_FAILED'|'TIMEOUT'|'BAD_OUTPUT'|'CLAUDE_ERROR'} ResponderErrorCode */
+/** @typedef {'SPAWN_FAILED'|'TIMEOUT'|'ABORTED'|'BAD_OUTPUT'|'CLAUDE_ERROR'} ResponderErrorCode */
 /** @typedef {{ ms: number, usd: number | null, turns: number | null, redactions: number }} ResponderMeta */
 
 export class ResponderError extends Error {
@@ -29,30 +31,50 @@ export class ResponderError extends Error {
 }
 
 /**
+ * Signals a child that leads a process group of its own, and everything it started: `claude` may be a script that
+ * starts the real one.
+ * @param {Pick<import('node:child_process').ChildProcess, 'pid'>} child
+ * @param {NodeJS.Signals} signal
+ */
+export function killGroup({ pid }, signal) {
+  if (pid === undefined) return
+  try {
+    process.kill(-pid, signal)
+  } catch {
+    // It is gone. macOS says EPERM instead of ESRCH while its processes wait to be reaped.
+  }
+}
+
+/**
  * @param {{
  *   root: string,
  *   question: string,
  *   askerName: string,
  *   marker: import('../state.js').Marker,
- *   spentUsd?: number,
+ *   maxBudgetUsd?: number | null,
+ *   signal?: AbortSignal,
  *   spawnFn?: typeof spawn,
- *   timeoutMs?: number,
+ *   killFn?: typeof killGroup,
+ *   timeoutMs?: number | null,
  *   addDirs?: string[],
  *   env?: NodeJS.ProcessEnv,
- * }} options `spentUsd` is what answering has cost in the last hour, for the limit in the marker. `addDirs` defaults to
- *   the auto memory directory of `root`, when there is one
+ * }} options `maxBudgetUsd` is what the run may cost and `timeoutMs` how long it may take, and null is no limit: those
+ *   of the marker are not looked at. `signal` ends the run. `addDirs` defaults to the auto memory directory of `root`,
+ *   when there is one
  * @returns {Promise<{ body: string, meta: ResponderMeta, redactedKinds: string[], denials?: string[] }>} `denials` names
  *   the tool of each denied call, never its input. It is for this machine, so it is not part of `meta`.
- * @throws {ResponderError | import('./command.js').ExcludeError | import('./command.js').LimitError}
+ * @throws {ResponderError | import('./command.js').ExcludeError}
  */
 export async function runResponder({
   root,
   question,
   askerName,
   marker,
-  spentUsd = 0,
+  maxBudgetUsd = null,
+  signal,
   spawnFn = spawn,
-  timeoutMs = RESPONDER_TIMEOUT_MS,
+  killFn = killGroup,
+  timeoutMs = null,
   addDirs,
   env = process.env,
 }) {
@@ -62,10 +84,10 @@ export async function runResponder({
     model: marker.model ?? RESPONDER_MODEL,
     settings: buildResponderSettings(marker),
     addDirs: addDirs ?? (memory ? [memory] : []),
-    maxBudgetUsd: remainingBudget(marker, spentUsd),
+    maxBudgetUsd,
   })
   const started = Date.now()
-  const stdout = await runClaude(spawnFn, args, { cwd: root, env, timeoutMs })
+  const stdout = await runClaude(spawnFn, args, { cwd: root, env, signal, killFn, timeoutMs })
   const ms = Date.now() - started
 
   const result = parseResult(stdout)
@@ -90,17 +112,26 @@ export async function runResponder({
 /**
  * @param {typeof spawn} spawnFn
  * @param {string[]} args
- * @param {{ cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number }} options
+ * @param {{
+ *   cwd: string,
+ *   env: NodeJS.ProcessEnv,
+ *   signal?: AbortSignal,
+ *   killFn: typeof killGroup,
+ *   timeoutMs: number | null,
+ * }} options
  * @returns {Promise<string>} stdout of a run that exited with 0
  */
-function runClaude(spawnFn, args, { cwd, env, timeoutMs }) {
+function runClaude(spawnFn, args, { cwd, env, signal, killFn, timeoutMs }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new ResponderError('ABORTED'))
     let child
     try {
       child = spawnFn('claude', args, {
         cwd,
         env: { ...env, HARNESS_COLLAB_RESPONDER: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
+        // The leader of a process group, so that everything it starts can be killed with it.
+        detached: true,
       })
     } catch {
       reject(new ResponderError('SPAWN_FAILED'))
@@ -115,22 +146,35 @@ function runClaude(spawnFn, args, { cwd, env, timeoutMs }) {
     let failure = null
     /** @type {NodeJS.Timeout | undefined} */
     let killTimer
+    /** @type {NodeJS.Timeout | undefined} */
+    let outputTimer
 
     // A process the child started may hold its pipes open: after a failure, do not wait for them.
-    const abandon = (/** @type {ResponderError} */ error) => {
+    const closeOutput = () => {
+      clearTimeout(outputTimer)
       child.stdout?.destroy()
       child.stderr?.destroy()
+    }
+    const abandon = (/** @type {ResponderError} */ error) => {
+      closeOutput()
       reject(error)
     }
     const stop = (/** @type {ResponderError} */ error) => {
       if (failure) return
       failure = error
-      clearTimeout(timer)
+      release()
       if (exited) return abandon(error)
-      child.kill('SIGTERM')
-      killTimer = setTimeout(() => child.kill('SIGKILL'), KILL_GRACE_MS)
+      killFn(child, 'SIGTERM')
+      killTimer = setTimeout(() => killFn(child, 'SIGKILL'), KILL_GRACE_MS)
     }
-    const timer = setTimeout(() => stop(new ResponderError('TIMEOUT', stderr, null)), timeoutMs)
+    const onAbort = () => stop(new ResponderError('ABORTED', stderr, null))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer =
+      timeoutMs === null ? undefined : setTimeout(() => stop(new ResponderError('TIMEOUT', stderr, null)), timeoutMs)
+    const release = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
 
     child.stdout?.on('data', (/** @type {Buffer} */ chunk) => {
       if (failure) return
@@ -143,23 +187,32 @@ function runClaude(spawnFn, args, { cwd, env, timeoutMs }) {
     })
     child.on('error', () => {
       // Without a process there is no exit to wait for.
-      clearTimeout(timer)
+      release()
       clearTimeout(killTimer)
       abandon(failure ?? new ResponderError('SPAWN_FAILED'))
     })
-    child.on('exit', () => {
-      exited = true
-      clearTimeout(killTimer)
-      if (failure) abandon(failure)
-    })
-    child.on('close', (code) => {
-      clearTimeout(timer)
+    const finish = (/** @type {number | null} */ code) => {
+      clearTimeout(outputTimer)
       if (failure) return reject(failure)
       const stdout = Buffer.concat(chunks).toString('utf8')
       if (code === 0) return resolve(stdout)
       // A run that stopped at its budget may still report what it cost.
       reject(new ResponderError('CLAUDE_ERROR', stderr, numberOrNull(parseResult(stdout)?.total_cost_usd)))
+    }
+    child.on('exit', (code) => {
+      exited = true
+      // The run is over: it is too late to stop it.
+      release()
+      clearTimeout(killTimer)
+      // What it started and left running, such as the real `claude` when a wrapper dies, would go on uncounted.
+      killFn(child, 'SIGKILL')
+      if (failure) return abandon(failure)
+      outputTimer = setTimeout(() => {
+        closeOutput()
+        finish(code)
+      }, OUTPUT_GRACE_MS)
     })
+    child.on('close', finish)
   })
 }
 

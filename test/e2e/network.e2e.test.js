@@ -67,7 +67,7 @@ describe('two harnesses on the real network', { skip: !process.env.HC_E2E, timeo
     const { stdout, code, ms } = await alice.cli('ask', 'What is recorded about the signup task? Name the file.')
     t.diagnostic(`answered in ${ms} ms: ${JSON.stringify(stdout)}`)
     assert.equal(code, 0)
-    assert.match(stdout, /^harness-collab: 1 answered, 0 declined, 0 timed out/)
+    assert.match(stdout, /^harness-collab: 1 answered, 0 declined, 0 left without answering/)
     const [, body] = stdout.split(/^--- Answer from Bob's harness \[[0-9a-f]{4}-[0-9a-f]{4}\].* ---$/m)
     assert.ok(body, 'no answer is labelled with the owner of B')
     assert.match(body, FIXTURE_FILES)

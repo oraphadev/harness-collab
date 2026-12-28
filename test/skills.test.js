@@ -196,5 +196,5 @@ test('connect checks a code given later, says what a refused limit leaves behind
 })
 
 test('status relays the warnings and the spending line', () => {
-  assert.match(readSkill('status').body, /the spending line\. Relay any warning/)
+  assert.match(readSkill('status').body, /the spending line, and the limits line if there is one\. Relay any warning/)
 })

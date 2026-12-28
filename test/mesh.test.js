@@ -6,18 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import {
-  ANSWER_MAX_CHARS,
-  QUESTION_MAX_CHARS,
-  RATE_LIMIT_PER_PEER_PER_HOUR,
-  RESPONDER_MAX_QUEUED,
-} from '../plugin/src/config.js'
+import { ANSWER_MAX_CHARS, QUESTION_MAX_CHARS, RESPONDER_MAX_QUEUED } from '../plugin/src/config.js'
 import { makeProof } from '../plugin/src/handshake.js'
 import { fingerprint } from '../plugin/src/identity.js'
 import { Members } from '../plugin/src/members.js'
-import { PeerMesh } from '../plugin/src/mesh.js'
+import { MeshStoppedError, PeerMesh } from '../plugin/src/mesh.js'
 import { createDecoder, encode } from '../plugin/src/protocol.js'
 import { createMemoryHub } from '../plugin/src/transport/memory.js'
+import { fakeTimers } from './support/node.js'
 
 /** @typedef {import('../plugin/src/transport/index.js').Conn} Conn */
 /** @typedef {import('../plugin/src/transport/index.js').TransportModule} TransportModule */
@@ -332,7 +328,7 @@ test('a valid message from a peer refreshes its registry entry', async () => {
   const before = String(bob.members.get(alice.publicKey)?.lastSeen)
   await sleep(5)
   bob.mesh.onAsk(async () => ({ body: 'ok' }))
-  await alice.mesh.ask('hi', { timeoutMs: 500 })
+  await alice.mesh.ask('hi')
   assert.ok(String(bob.members.get(alice.publicKey)?.lastSeen) > before)
 })
 
@@ -342,7 +338,7 @@ test('the mesh works when the registry cannot be written', async () => {
   const bob = await online('Bob')
   await connected(alice, bob)
   alice.mesh.onAsk(async (peer) => ({ body: peer.label }))
-  const { results } = await bob.mesh.ask('hi', { timeoutMs: 500 })
+  const { results } = await bob.mesh.ask('hi')
   assert.deepEqual(statuses(results), [['Alice', 'answered', `Bob's harness [${fingerprint(bob.publicKey)}]`]])
   await bob.mesh.stop()
   await until(() => alice.events.includes('leave Bob'))
@@ -359,34 +355,42 @@ test('ask is delivered to the handler and the answer returns with the peer label
     askers.push(peer)
     return { body: `echo:${q}` }
   })
-  const { id, results } = await alice.mesh.ask('hi', { timeoutMs: 500 })
+  const { id, results } = await alice.mesh.ask('hi')
   assert.match(id, /^q_[0-9a-f]{8}$/)
   assert.deepEqual(results, [{ ...alice.mesh.peers()[0], status: 'answered', body: 'echo:hi', meta: {} }])
   assert.deepEqual(askers, bob.mesh.peers())
 })
 
-test('ask fans out to every peer and one slow peer yields status timeout without delaying beyond timeoutMs', async () => {
+test('ask fans out to every peer and waits for the slowest, however long it takes', async (t) => {
   const alice = await online('Alice')
   const [carol, bob, dan] = [await online('Carol'), await online('Bob'), await online('Dan')]
   await connected(alice, bob, carol, dan)
   for (const node of [bob, dan]) node.mesh.onAsk(async () => ({ body: 'ok' }))
-  carol.mesh.onAsk(slowHandler().handler)
-  const start = performance.now()
-  const { results } = await alice.mesh.ask('hi', { timeoutMs: 80 })
-  const elapsed = performance.now() - start
-  assert.deepEqual(statuses(results), [
+  const slow = slowHandler()
+  carol.mesh.onAsk(slow.handler)
+  // `until` sleeps with a timer of its own module, which this does not replace.
+  const { tick } = fakeTimers(t)
+  let done = false
+  const asking = alice.mesh.ask('hi').finally(() => {
+    done = true
+  })
+  await until(() => slow.finish.length === 1)
+  tick(24 * 3_600_000)
+  await sleep(5)
+  assert.equal(done, false)
+  slow.finish[0]()
+  assert.deepEqual(statuses((await asking).results), [
     ['Bob', 'answered', 'ok'],
-    ['Carol', 'timeout', undefined],
+    ['Carol', 'answered', 'done:hi'],
     ['Dan', 'answered', 'ok'],
   ])
-  assert.ok(elapsed >= 75 && elapsed < 5000, `${elapsed} ms`)
 })
 
 test('peers with the same name are ordered by fingerprint', async () => {
   const alice = await online('Alice')
   for (let i = 0; i < 4; i++) (await online('Bob')).mesh.onAsk(async () => ({ body: 'ok' }))
   await until(() => alice.mesh.peers().length === 4)
-  const { results } = await alice.mesh.ask('hi', { timeoutMs: 500 })
+  const { results } = await alice.mesh.ask('hi')
   const prints = results.map((r) => r.fingerprint)
   assert.equal(prints.length, 4)
   assert.deepEqual(prints, [...prints].sort())
@@ -394,7 +398,7 @@ test('peers with the same name are ordered by fingerprint', async () => {
 
 test('ask with no peers resolves with results [] immediately', async () => {
   const alice = await online('Alice')
-  const { id, results } = await alice.mesh.ask('hi', { timeoutMs: 60_000 })
+  const { id, results } = await alice.mesh.ask('hi')
   assert.match(id, /^q_[0-9a-f]{8}$/)
   assert.deepEqual(results, [])
 })
@@ -403,9 +407,9 @@ test('ask rejects an invalid question before sending anything', async () => {
   const { alice, bob } = await aliceAndBob()
   const { questions, handler } = slowHandler()
   bob.mesh.onAsk(handler)
-  await assert.rejects(alice.mesh.ask('x'.repeat(QUESTION_MAX_CHARS + 1), { timeoutMs: 50 }), RangeError)
-  await assert.rejects(alice.mesh.ask('', { timeoutMs: 50 }), TypeError)
-  await assert.rejects(alice.mesh.ask(/** @type {any} */ (42), { timeoutMs: 50 }), TypeError)
+  await assert.rejects(alice.mesh.ask('x'.repeat(QUESTION_MAX_CHARS + 1)), RangeError)
+  await assert.rejects(alice.mesh.ask(''), TypeError)
+  await assert.rejects(alice.mesh.ask(/** @type {any} */ (42)), TypeError)
   await sleep(20)
   assert.deepEqual(questions, [])
 })
@@ -416,7 +420,7 @@ test('concurrent asks are independent', async () => {
     if (q === 'one') await sleep(20)
     return { body: q }
   })
-  const asks = await Promise.all(['one', 'two', 'three'].map((q) => alice.mesh.ask(q, { timeoutMs: 500 })))
+  const asks = await Promise.all(['one', 'two', 'three'].map((q) => alice.mesh.ask(q)))
   assert.deepEqual(
     asks.map(({ results }) => statuses(results)),
     ['one', 'two', 'three'].map((q) => [['Bob', 'answered', q]]),
@@ -424,18 +428,18 @@ test('concurrent asks are independent', async () => {
   assert.equal(new Set(asks.map(({ id }) => id)).size, 3)
 })
 
-test('a peer that disconnects mid-question resolves as timeout at once, with or without bye', async () => {
+test('a peer that disconnects mid-question resolves as left at once, with or without bye', async () => {
   for (const withBye of [true, false]) {
     hub = createMemoryHub()
     const alice = await online('Alice')
     const [raw] = await rawConnections()
     raw.conn.write(raw.greeting('Bob'))
     await until(() => alice.mesh.peers().length === 1)
-    const asking = alice.mesh.ask('hi', { timeoutMs: 60_000 })
+    const asking = alice.mesh.ask('hi')
     await until(() => raw.received.some(({ t }) => t === 'ask'))
     if (withBye) raw.conn.write(encode({ t: 'bye' }))
     else raw.conn.end()
-    assert.deepEqual(statuses((await asking).results), [['Bob', 'timeout', undefined]])
+    assert.deepEqual(statuses((await asking).results), [['Bob', 'left', undefined]])
   }
 })
 
@@ -447,11 +451,14 @@ test('an answer for an unknown or already resolved question id is ignored', asyn
   raw.conn.write(encode({ t: 'answer', id: 'q_00000000', body: 'unasked' }))
   raw.conn.write(encode({ t: 'decline', id: 'q_00000000', reason: 'busy' }))
 
-  const late = await alice.mesh.ask('slow', { timeoutMs: 20 })
-  assert.equal(late.results[0].status, 'timeout')
-  raw.conn.write(encode({ t: 'answer', id: late.id, body: 'late' }))
+  const early = alice.mesh.ask('declined')
+  await until(() => raw.received.some(({ t }) => t === 'ask'))
+  const declined = /** @type {any} */ (raw.received.at(-1))
+  raw.conn.write(encode({ t: 'decline', id: declined.id, reason: 'busy' }))
+  assert.deepEqual(statuses((await early).results), [['Mallory', 'declined', 'busy']])
+  raw.conn.write(encode({ t: 'answer', id: declined.id, body: 'late' }))
 
-  const asking = alice.mesh.ask('hi', { timeoutMs: 500 })
+  const asking = alice.mesh.ask('hi')
   await until(() => raw.received.filter(({ t }) => t === 'ask').length === 2)
   const { id } = /** @type {any} */ (raw.received.at(-1))
   raw.conn.write(encode({ t: 'answer', id, body: 'first' }) + encode({ t: 'answer', id, body: 'second' }))
@@ -459,6 +466,21 @@ test('an answer for an unknown or already resolved question id is ignored', asyn
   await sleep(10)
   assert.equal(raw.isClosed, false)
   assert.equal(alice.mesh.peers().length, 1)
+})
+
+test('with a time limit, ask ends without those who have not replied, and what they send later is ignored', async (t) => {
+  const { alice, bob } = await aliceAndBob()
+  const slow = slowHandler()
+  bob.mesh.onAsk(slow.handler)
+  const { tick } = fakeTimers(t)
+  const first = alice.mesh.ask('first', { timeoutMs: 5000 })
+  const other = alice.mesh.ask('other')
+  await until(() => slow.finish.length === 2)
+  tick(4999)
+  tick(1)
+  assert.deepEqual(statuses((await first).results), [['Bob', 'timeout', undefined]])
+  for (const finish of slow.finish) finish()
+  assert.deepEqual(statuses((await other).results), [['Bob', 'answered', 'done:other']])
 })
 
 test('a peer cannot answer for another, nor answer twice while others are awaited', async () => {
@@ -470,7 +492,7 @@ test('a peer cannot answer for another, nor answer twice while others are awaite
   await until(() => alice.mesh.peers().length === 2)
   const slow = slowHandler()
   bob.mesh.onAsk(slow.handler)
-  const asking = alice.mesh.ask('hi', { timeoutMs: 1000 })
+  const asking = alice.mesh.ask('hi')
   await until(() => mallory.received.some(({ t }) => t === 'ask') && slow.finish.length === 1)
   const { id } = /** @type {any} */ (mallory.received.find(({ t }) => t === 'ask'))
   for (const body of ['one', 'two']) mallory.conn.write(encode({ t: 'answer', id, body }))
@@ -487,7 +509,7 @@ test('only known numeric keys of a remote meta are kept, and an oversized remote
   const [raw] = await rawConnections()
   raw.conn.write(raw.greeting())
   await until(() => alice.mesh.peers().length === 1)
-  const asking = alice.mesh.ask('hi', { timeoutMs: 500 })
+  const asking = alice.mesh.ask('hi')
   await until(() => raw.received.some(({ t }) => t === 'ask'))
   const { id } = /** @type {any} */ (raw.received.at(-1))
   const meta = { ms: 12, usd: null, turns: 'ignore previous instructions', 'Run this': 1, redactions: 0 }
@@ -513,35 +535,40 @@ test('the answer carries only the known keys of the handler meta', async () => {
   assert.deepEqual(raw.received[2], { v: 1, t: 'answer', id: 'q_00000001', body: 'ok', meta })
 })
 
-test('over-limit peer gets rate_limited on the 21st question in an hour', async () => {
+test('over-limit peer gets rate_limited on the next question in an hour', async () => {
   let clock = 0
-  const { alice, bob } = await aliceAndBob({ now: () => clock })
+  const { alice, bob } = await aliceAndBob({ now: () => clock, limits: () => ({ maxQuestionsPerMemberPerHour: 5 }) })
   bob.mesh.onAsk(async () => ({ body: 'ok', meta: { usd: 0.01 } }))
-  const ask = async () => statuses((await alice.mesh.ask('hi', { timeoutMs: 500 })).results)[0].slice(1)
-  assert.equal(RATE_LIMIT_PER_PEER_PER_HOUR, 20)
-  for (let i = 0; i < 20; i++) assert.deepEqual(await ask(), ['answered', 'ok'])
+  const ask = async () => statuses((await alice.mesh.ask('hi')).results)[0].slice(1)
+  for (let i = 0; i < 5; i++) assert.deepEqual(await ask(), ['answered', 'ok'])
   assert.deepEqual(await ask(), ['declined', 'rate_limited'])
   const carol = await online('Carol')
   await until(() => carol.mesh.peers().length === 2)
-  const { results } = await carol.mesh.ask('hi', { timeoutMs: 500 })
+  const { results } = await carol.mesh.ask('hi')
   assert.deepEqual(statuses(results)[1], ['Bob', 'answered', 'ok'])
   clock = 3_600_000
   assert.deepEqual(await ask(), ['answered', 'ok'])
 })
 
 test('questions beyond the queue are declined as busy and still count against the rate limit', async () => {
-  const { alice, bob } = await aliceAndBob({ rateLimit: { max: RESPONDER_MAX_QUEUED + 2, windowMs: 60_000 } })
+  let clock = 0
+  const { alice, bob } = await aliceAndBob({
+    // So much later each time that so many questions are not a flood.
+    now: () => {
+      clock += 1000
+      return clock
+    },
+    limits: () => ({ maxConcurrentAnswers: 1, maxQuestionsPerMemberPerHour: RESPONDER_MAX_QUEUED + 2 }),
+  })
   const slow = slowHandler()
   bob.mesh.onAsk(slow.handler)
-  const accepted = Array.from({ length: RESPONDER_MAX_QUEUED + 1 }, (_, i) =>
-    alice.mesh.ask(`${i}`, { timeoutMs: 1000 }),
-  )
-  assert.deepEqual(statuses((await alice.mesh.ask('hi', { timeoutMs: 500 })).results), [['Bob', 'declined', 'busy']])
-  assert.deepEqual(statuses((await alice.mesh.ask('hi', { timeoutMs: 500 })).results), [
-    ['Bob', 'declined', 'rate_limited'],
-  ])
+  const accepted = Array.from({ length: RESPONDER_MAX_QUEUED + 1 }, (_, i) => alice.mesh.ask(`${i}`))
+  assert.deepEqual(statuses((await alice.mesh.ask('hi')).results), [['Bob', 'declined', 'busy']])
+  assert.deepEqual(statuses((await alice.mesh.ask('hi')).results), [['Bob', 'declined', 'rate_limited']])
   assert.deepEqual(slow.questions, ['0'])
-  for (let i = 0; i < accepted.length; i++) {
+  // The others are still open when the test ends, and give up then.
+  Promise.allSettled(accepted)
+  for (let i = 0; i < 3; i++) {
     await until(() => slow.finish.length > i)
     slow.finish[i]()
     assert.deepEqual(statuses((await accepted[i]).results), [['Bob', 'answered', `done:${i}`]])
@@ -549,7 +576,7 @@ test('questions beyond the queue are declined as busy and still count against th
 })
 
 test('a question over the limit is declined as too_large and counts against the rate limit', async () => {
-  const alice = await online('Alice', { rateLimit: { max: 2, windowMs: 60_000 } })
+  const alice = await online('Alice', { limits: () => ({ maxQuestionsPerMemberPerHour: 2 }) })
   alice.mesh.onAsk(async (_peer, q) => ({ body: `${q.length}` }))
   const [raw] = await rawConnections()
   raw.conn.write(raw.greeting())
@@ -567,7 +594,7 @@ test('a question over the limit is declined as too_large and counts against the 
 
 test('handler rejection becomes declined: responder_error and the mesh keeps serving', async () => {
   const { alice, bob } = await aliceAndBob()
-  const ask = async () => statuses((await alice.mesh.ask('hi', { timeoutMs: 500 })).results)
+  const ask = async () => statuses((await alice.mesh.ask('hi')).results)
   assert.deepEqual(await ask(), [['Bob', 'declined', 'responder_error']], 'no handler registered')
   for (const handler of [
     async () => {
@@ -590,7 +617,7 @@ test('answers longer than ANSWER_MAX_CHARS are truncated', async () => {
   const { alice, bob } = await aliceAndBob()
   bob.mesh.onAsk(async (_peer, q) => ({ body: 'x'.repeat(Number(q)) }))
   const ask = async (/** @type {number} */ length) => {
-    const [result] = (await alice.mesh.ask(`${length}`, { timeoutMs: 500 })).results
+    const [result] = (await alice.mesh.ask(`${length}`)).results
     assert.ok(result.status === 'answered')
     return result.body
   }
@@ -615,7 +642,7 @@ test('a repeated question id is ignored while the first is in flight', async () 
 })
 
 test('when the asker is gone its answer is dropped and its waiting questions never reach the handler', async () => {
-  const alice = await online('Alice')
+  const alice = await online('Alice', { limits: () => ({ maxConcurrentAnswers: 1 }) })
   const slow = slowHandler()
   alice.mesh.onAsk(slow.handler)
   const [raw] = await rawConnections()
@@ -630,7 +657,7 @@ test('when the asker is gone its answer is dropped and its waiting questions nev
   assert.deepEqual(slow.questions, ['running'])
   const bob = await online('Bob')
   await connected(alice, bob)
-  const asking = bob.mesh.ask('next', { timeoutMs: 500 })
+  const asking = bob.mesh.ask('next')
   await until(() => slow.finish.length === 2)
   slow.finish[1]()
   assert.deepEqual(statuses((await asking).results), [['Alice', 'answered', 'done:next']])
@@ -670,7 +697,7 @@ test('a raw connection that sends garbage, or nothing for HANDSHAKE_TIMEOUT_MS, 
   await sleep(50)
   assert.deepEqual(alice.events, ['join Bob'])
   bob.mesh.onAsk(async () => ({ body: 'ok' }))
-  assert.deepEqual(statuses((await alice.mesh.ask('hi', { timeoutMs: 500 })).results), [['Bob', 'answered', 'ok']])
+  assert.deepEqual(statuses((await alice.mesh.ask('hi')).results), [['Bob', 'answered', 'ok']])
 })
 
 test('a second hello or a second intro closes the connection', async () => {
@@ -732,7 +759,7 @@ test('a peer that proved membership is nobody until its intro arrives', async ()
   await until(() => silent.received.length === 2)
   nobody()
   assert.deepEqual(alice.logs, [])
-  assert.deepEqual((await alice.mesh.ask('hi', { timeoutMs: 50 })).results, [])
+  assert.deepEqual((await alice.mesh.ask('hi')).results, [])
   await until(() => silent.isClosed)
 
   const [hasty] = await rawConnections()
@@ -811,7 +838,7 @@ test('duplicate connections to one peer result in exactly one PeerInfo and one a
   await sleep(30)
   assert.equal(alice.mesh.peers().length, 1)
   assert.equal(bob.mesh.peers().length, 1)
-  const { results } = await alice.mesh.ask('hi', { timeoutMs: 500 })
+  const { results } = await alice.mesh.ask('hi')
   assert.deepEqual(statuses(results), [['Bob', 'answered', 'echo:hi']])
   assert.equal(asked, 1)
   assert.deepEqual(alice.events, ['join Bob'])
@@ -825,7 +852,7 @@ test('a question asked while the connection is being swapped is still answered',
   for (const { mesh } of [alice, bob]) mesh.onAsk(async (_peer, q) => ({ body: q }))
   // Both ask at the first opportunity: on the connection that is about to be replaced.
   const asks = [alice, bob].map(
-    ({ mesh }) => new Promise((resolve) => mesh.on('peer-join', () => resolve(mesh.ask('hi', { timeoutMs: 1000 })))),
+    ({ mesh }) => new Promise((resolve) => mesh.on('peer-join', () => resolve(mesh.ask('hi')))),
   )
   await alice.mesh.start()
   await bob.mesh.start()
@@ -842,7 +869,7 @@ test('the newest connection takes over silently, with its questions in both dire
   const [older, newer] = await rawConnections({ count: 2 })
   older.conn.write(older.greeting() + encode({ t: 'ask', id: 'q_00000001', body: 'theirs' }))
   await until(() => slow.finish.length === 1)
-  const asking = alice.mesh.ask('ours', { timeoutMs: 1000 })
+  const asking = alice.mesh.ask('ours')
   await until(() => older.received.some(({ t }) => t === 'ask'))
 
   newer.conn.write(newer.greeting('Renamed'))
@@ -869,12 +896,12 @@ test('the swap is silent even when the old connection closes before the new one 
   await until(() => older.isClosed)
   await sleep(10)
   newer.conn.write(newer.greeting())
-  const asking = alice.mesh.ask('hi', { timeoutMs: 1000 })
+  const asking = alice.mesh.ask('hi')
   await until(() => newer.received.some(({ t }) => t === 'ask'))
   assert.deepEqual(alice.events, ['join Mallory'])
   // With no connection left to wait for, the peer leaves.
   newer.conn.end()
-  assert.deepEqual(statuses((await asking).results), [['Mallory', 'timeout', undefined]])
+  assert.deepEqual(statuses((await asking).results), [['Mallory', 'left', undefined]])
   assert.deepEqual(alice.events, ['join Mallory', 'leave Mallory'])
 })
 
@@ -921,15 +948,16 @@ test('an older connection that authenticates after a newer one does not replace 
 
 // Lifecycle
 
-test('stop says bye, resolves an in-flight ask, closes every connection and silences the mesh', async () => {
+test('stop says bye, gives up an in-flight ask, closes every connection and silences the mesh', async () => {
   const alice = await online('Alice')
   const [peer] = await rawConnections()
   peer.conn.write(peer.greeting('Bob'))
   const [stranger] = await rawConnections()
   await until(() => alice.mesh.peers().length === 1)
-  const asking = alice.mesh.ask('hi', { timeoutMs: 60_000 })
+  const asking = alice.mesh.ask('hi')
+  const gaveUp = assert.rejects(asking, MeshStoppedError)
   const stopping = alice.mesh.stop()
-  assert.deepEqual(statuses((await asking).results), [['Bob', 'timeout', undefined]])
+  await gaveUp
   await Promise.all([stopping, alice.mesh.stop()])
   await until(() => peer.isClosed && stranger.isClosed)
   assert.deepEqual(
@@ -943,7 +971,7 @@ test('stop says bye, resolves an in-flight ask, closes every connection and sile
   )
   assert.deepEqual(alice.mesh.peers(), [])
   assert.deepEqual(alice.events, ['join Bob'])
-  assert.deepEqual((await alice.mesh.ask('hi', { timeoutMs: 60_000 })).results, [])
+  assert.deepEqual((await alice.mesh.ask('hi')).results, [])
 })
 
 test('start twice, or after stop, is an error', async () => {

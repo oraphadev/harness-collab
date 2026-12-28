@@ -1,7 +1,7 @@
 {
   "name": "harness-collab",
   "displayName": "Harness Collab",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Your agent asks your teammates' agents what they already know about the code. Peer to peer, read-only, no server.",
   "author": { "name": "oraphadev", "url": "https://github.com/oraphadev" },
   "homepage": "https://github.com/oraphadev/harness-collab",

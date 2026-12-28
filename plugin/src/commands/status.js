@@ -36,10 +36,11 @@ const SESSION_ID_MAX_CHARS = 200
  *   fingerprint: string | null,
  *   node: NodeStatus,
  *   spend: Spend | null,
+ *   limits: import('../answer-limits.js').AnswerLimits | null,
  *   peers: PeerInfo[],
  *   members: Member[],
  *   warnings: string[],
- * }} Status
+ * }} Status `limits` has null for each one that is not set, or that cannot be used: there is a warning then
  */
 
 /** @type {NodeStatus} */
@@ -149,6 +150,20 @@ function spendLine({ usdLastHour, limitUsd, estimated }, displayUsd, invalidLimi
 }
 
 /**
+ * The limits that are set, except the one on spending, which is in the line above it.
+ * @param {import('../answer-limits.js').AnswerLimits} limits
+ * @param {typeof import('../answer-limits.js').describeLimit} describe
+ * @returns {string[]} one line, or none
+ */
+function limitsLine(limits, describe) {
+  const set = /** @type {(keyof typeof describe)[]} */ (Object.keys(describe)).flatMap((field) => {
+    const value = limits[field]
+    return value === null ? [] : [describe[field](value)]
+  })
+  return set.length === 0 ? [] : [`  limits:  ${set.join(', ')}`]
+}
+
+/**
  * @param {string} title
  * @param {string[]} lines
  */
@@ -187,6 +202,7 @@ export async function run(args, io) {
       fingerprint: null,
       node: OFFLINE,
       spend: null,
+      limits: null,
       peers: [],
       members: [],
       warnings: [],
@@ -217,17 +233,20 @@ export async function run(args, io) {
   }
 
   const { node, peers, spend } = current
-  const [{ hasInvalidLimit, invalidExcludes }, { displayUsd }] = await Promise.all([
+  const [{ invalidExcludes }, limiting, { displayUsd }] = await Promise.all([
     import('../responder/command.js'),
+    import('../answer-limits.js'),
     import('../display.js'),
   ])
   const warnings = invalidExcludes(marker.exclude).map(
     (entry) => `exclude entry ${entry} cannot be applied; questions are being declined`,
   )
-  const invalidLimit = hasInvalidLimit(marker)
-  if (invalidLimit) {
-    warnings.push('maxUsdPerHour is not a number greater than 0; questions are being declined')
+  const invalidLimits = limiting.invalidLimits(marker)
+  for (const field of invalidLimits) {
+    warnings.push(`${limiting.invalidLimitMessage(field)}; questions are being declined`)
   }
+  // As in the marker, which is what the node reads for each question. So they are right while it is offline too.
+  const limits = limiting.usableLimits(marker)
   /** @type {Status} */
   const status = {
     linked: true,
@@ -237,6 +256,7 @@ export async function run(args, io) {
     fingerprint: marker.fingerprint,
     node,
     spend,
+    limits,
     peers,
     members,
     warnings,
@@ -252,7 +272,8 @@ export async function run(args, io) {
     `  network: ${status.network}`,
     `  node:    ${node.online ? online : 'offline'}`,
     ...warnings.map((warning) => `  warning: ${warning}`),
-    ...(spend ? [spendLine(spend, displayUsd, invalidLimit)] : []),
+    ...(spend ? [spendLine(spend, displayUsd, invalidLimits.includes('maxUsdPerHour'))] : []),
+    ...limitsLine(limits, limiting.describeLimit),
     ...section(
       'peers online',
       peers.map((peer) => peer.label + since(peer.newSince)),

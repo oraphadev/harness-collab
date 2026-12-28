@@ -475,7 +475,7 @@ test('after a dropped connection two nodes meet again, with one connection each 
       [alice, 'Bob'],
       [bob, 'Alice'],
     ]) {
-      const { results } = await /** @type {typeof alice} */ (from).mesh.ask(question, { timeoutMs: 20_000 })
+      const { results } = await /** @type {typeof alice} */ (from).mesh.ask(question)
       assert.deepEqual(
         results.map((result) => [result.status, /** @type {any} */ (result).body]),
         [['answered', `${to}:${question}`]],

@@ -6,7 +6,10 @@ import { setImmediate as tick } from 'node:timers/promises'
 import { MAX_LINE_BYTES } from '../config.js'
 
 /** @typedef {'OFFLINE' | 'TIMEOUT' | 'BAD_RESPONSE' | 'IN_USE' | 'UNSAFE_DIR' | 'LISTEN_FAILED'} IpcErrorCode */
-/** @typedef {(request: Record<string, unknown>) => unknown} Handler returns the response, or a promise of it */
+/**
+ * Returns the response, or a promise of it. `signal` says that the client is gone, and nobody will read it.
+ * @typedef {(request: Record<string, unknown>, signal: AbortSignal) => unknown} Handler
+ */
 /** @typedef {(op: string, error: string) => void} OnFailure receives the code or the name of the error, never its message */
 
 const NEWLINE = 0x0a
@@ -81,9 +84,10 @@ function clearStale(path) {
  * @param {Buffer} line
  * @param {Record<string, Handler>} handlers
  * @param {OnFailure} onFailure
+ * @param {AbortSignal} signal
  * @returns {Promise<string>} the response, as JSON. Never rejects
  */
-async function respond(line, handlers, onFailure) {
+async function respond(line, handlers, onFailure, signal) {
   const failure = (/** @type {string} */ error) => JSON.stringify({ ok: false, error })
   let request
   try {
@@ -94,7 +98,7 @@ async function respond(line, handlers, onFailure) {
   if (typeof request !== 'object' || request === null || Array.isArray(request)) return failure('bad_request')
   if (typeof request.op !== 'string' || !Object.hasOwn(handlers, request.op)) return failure('unknown_op')
   try {
-    return JSON.stringify(await handlers[request.op](request))
+    return JSON.stringify(await handlers[request.op](request, signal))
   } catch (error) {
     const { code, name } = /** @type {{ code?: unknown, name?: unknown }} */ (error ?? {})
     onFailure(request.op, String(code ?? name ?? 'unknown'))
@@ -118,7 +122,11 @@ export async function startIpcServer(path, handlers, onFailure = () => {}) {
   const clients = new Set()
   const server = createServer((socket) => {
     clients.add(socket)
-    socket.on('close', () => clients.delete(socket))
+    const gone = new AbortController()
+    socket.on('close', () => {
+      clients.delete(socket)
+      gone.abort()
+    })
     // The client left. There is nobody to tell.
     socket.on('error', () => {})
     /** @type {Buffer[]} */
@@ -134,7 +142,7 @@ export async function startIpcServer(path, handlers, onFailure = () => {}) {
       chunks.push(part)
       if (end === -1) return
       complete = true
-      socket.end(`${await respond(Buffer.concat(chunks), handlers, onFailure)}\n`)
+      socket.end(`${await respond(Buffer.concat(chunks), handlers, onFailure, gone.signal)}\n`)
     })
   })
   await new Promise((resolve, reject) => {
@@ -201,10 +209,10 @@ function isPrivate(path) {
 }
 
 /**
- * Sends one request. Always settles, within `timeoutMs`.
+ * Sends one request. Settles when the node responds or closes the connection, and within `timeoutMs` if there is one.
  * @param {string} path
  * @param {object} request
- * @param {{ timeoutMs: number }} options
+ * @param {{ timeoutMs: number | null }} options null is no limit
  * @returns {Promise<Record<string, unknown>>}
  * @throws {IpcError} `OFFLINE` when no node of this user is there to respond, `TIMEOUT`, or `BAD_RESPONSE`
  */
@@ -225,10 +233,8 @@ export function ipcRequest(path, request, { timeoutMs }) {
       socket.destroy()
       settle()
     }
-    const timer = setTimeout(
-      () => finish(() => reject(new IpcError('TIMEOUT', `no response within ${timeoutMs} ms`))),
-      timeoutMs,
-    )
+    const giveUp = () => finish(() => reject(new IpcError('TIMEOUT', `no response within ${timeoutMs} ms`)))
+    const timer = timeoutMs === null ? undefined : setTimeout(giveUp, timeoutMs)
     socket.on('connect', () => socket.write(`${JSON.stringify(request)}\n`))
     socket.on('error', (error) => finish(() => reject(offline(NOBODY_LISTENS.includes(codeOf(error))))))
     // After a response or an error this does nothing: the promise is already settled.

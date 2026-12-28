@@ -27,11 +27,11 @@ Skills, typed in a Claude Code session, cover the everyday uses:
 
 | Command | What it does |
 | --- | --- |
-| `harness-collab status` | Network, node, spending in the last hour, peers online and known members. `--json` for scripts. |
+| `harness-collab status` | Network, node, spending in the last hour, limits that are set, peers online and known members. `--json` for scripts. |
 | `harness-collab doctor` | Check the installation and say how to fix each problem. `--json` for a bug report, `--skip-network` to leave out the network check. |
 | `harness-collab probe [code]` | Test whether two machines can reach each other. Never joins a network, whatever code it is given. `--timeout <ms>` changes how long it waits, 60 seconds by default, and `--json` prints events for scripts. |
 | `harness-collab invite` | Print the invite code of your network again. |
-| `harness-collab limit [<usd-per-hour> \| off]` | Set the most that answering may cost in any 60 minutes, for all members together, or remove that limit with `off`. Without an argument, print it. The amount is a plain number from 0.01 to 10000, with at most two decimals. Needs a linked harness, online or not, and applies to the next question. |
+| `harness-collab limit [<usd-per-hour> \| off]` | Set the most that answering may cost in any 60 minutes, for all members together, or remove that limit with `off`. Without an argument, print all the [limits](#configuration) on answering, as the node will apply them. The others are set by hand. The amount is a plain number from 0.01 to 10000, with at most two decimals. Needs a linked harness, online or not, and applies to the next question. |
 | `harness-collab setup` | Install the runtime dependency. Needs npm. |
 
 `harness-collab --version` prints the version of the plugin.
@@ -42,7 +42,7 @@ You rarely type these. Some of them change the link of the harness, which the sk
 
 | Command | What it does |
 | --- | --- |
-| `harness-collab ask '<question>'` | Ask every online member and print the answers. `--timeout <ms>` shortens the wait, which is 90 seconds at most. |
+| `harness-collab ask '<question>'` | Ask every online member and print the answers. It has no time limit by default: it ends when every member who was online has answered, declined or gone offline, or when the node of this machine stops. `--timeout <ms>` makes it wait that long and no longer, at most 86400000 ms, for the answers. Members that have not replied by then are shown as `timed out`. They are not told, and finish their answers. The instruction that agents get does not use this option. |
 | `harness-collab init --owner <name>` | Create a network and link this harness to it. |
 | `harness-collab join <code> --owner <name>` | Link this harness to an existing network. |
 | `harness-collab up --session <id>` | Run the node. It stays in the foreground until stopped. |
@@ -58,17 +58,26 @@ You rarely type these. Some of them change the link of the harness, which the sk
 
 ## Configuration
 
-Linking creates `.claude/harness-collab.local.json` in your harness. It holds no secrets and is ignored by git locally. You may edit three fields:
+Linking creates `.claude/harness-collab.local.json` in your harness. It holds no secrets and is ignored by git locally. You may edit six fields. The last four are limits on answering, and none is set by default:
 
 | Field | Effect |
 | --- | --- |
 | `exclude` | More patterns the responder may not read, at any depth, such as `["customers/**", "*.csv"]`. |
 | `model` | The model that answers, as `claude` accepts it, such as `"sonnet"`. Not set by default, which means Haiku. |
-| `maxUsdPerHour` | The most that answering may cost in any 60 minutes, for all members together, in USD: a number greater than 0, without quotes. `harness-collab limit` writes it. Not set by default, which means no limit. |
+| `maxUsdPerHour` | The most that answering may cost in any 60 minutes, for all members together, in USD: a number of at least 0.01, without quotes. `harness-collab limit` writes it. |
+| `maxQuestionsPerMemberPerHour` | The most questions from each member in any 60 minutes. The next ones are declined as `rate_limited`, and a member that goes on after 20 refusals is disconnected. A whole number from 1 to 10000. |
+| `maxConcurrentAnswers` | The most answers being written at the same time, for all members together. Further questions wait. A whole number from 1 to 100. |
+| `maxAnswerSeconds` | How long one answer may take. After that the run is stopped, and the question is declined as `responder_error`. A whole number from 1 to 86400. |
 
 Changes apply to the next question, with no restart. Keep the other fields and the JSON valid, or the harness stops answering.
 
-With a limit, questions are declined as `rate_limited` once the last 60 minutes have cost that much, and each answer may cost only what is left of it. If the value is not a number greater than 0, every question is declined until you fix it, and `harness-collab status` shows [a warning](troubleshooting.md#maxusdperhour-is-not-a-number-greater-than-0-questions-are-being-declined). After editing the field by hand, run `harness-collab limit` to see what the harness will apply: a misspelled field name means no limit. What it means to have no limit is in the [security notes](security.md#known-limits).
+With a spending limit, questions are declined as `rate_limited` once the last 60 minutes have cost that much. Each answer is given what is left of it, so further questions wait until that answer is finished: in practice, one answer is written after another. If it cost less, the next question gets the rest. If an answer hangs, everybody waits, so consider `maxAnswerSeconds` as well.
+
+Up to 100 more questions wait, for these two limits and for all members together, and the next ones are declined as `busy`. A question that waits stays there until its turn comes or its asker goes offline. An answer that was begun is stopped when its asker goes offline, unless there is a spending limit: then it is finished, so that its real cost is counted.
+
+Each question keeps the limits that were set when it arrived, also while it waits. Later questions wait behind it, even if you remove a limit meanwhile. Answers that are already being written are not stopped by a change. To apply a change to everything at once, disconnect and connect again. `maxQuestionsPerMemberPerHour` also counts the questions of the last hour that came before you set it.
+
+If the value of a limit is not valid, every new question is declined until you fix it, and `harness-collab status` shows [a warning](troubleshooting.md#maxusdperhour-is-not-a-number-of-at-least-001-questions-are-being-declined). Questions that were already waiting are still answered, under the limits they arrived with. After editing the file by hand, run `harness-collab limit` to see what the harness will apply: a misspelled field name means no limit. What it means to have no limits is in the [security notes](security.md#known-limits).
 
 Patterns are relative to the harness: no leading `/` or `~`, no `.` or `..` segments, no `//`, no parentheses. While one of them [cannot be applied](security.md#what-a-peer-cannot-do), every question is declined, and `harness-collab status` shows a warning. The [exact rules](troubleshooting.md#exclude-entry-1-cannot-be-applied-questions-are-being-declined) are in the troubleshooting page. Your patterns add to the [default deny list](security.md#what-a-peer-cannot-do), which cannot be shortened.
 

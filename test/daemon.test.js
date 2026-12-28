@@ -19,7 +19,7 @@ import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { ASK_TIMEOUT_MS, QUESTION_MAX_CHARS } from '../plugin/src/config.js'
+import { QUESTION_MAX_CHARS } from '../plugin/src/config.js'
 import { Members } from '../plugin/src/members.js'
 import { PeerMesh } from '../plugin/src/mesh.js'
 import { startNode } from '../plugin/src/node/daemon.js'
@@ -68,8 +68,7 @@ async function online(harness, { responder = answers, transport = hub } = {}) {
 const request = (/** @type {Harness} */ harness, /** @type {object} */ message) =>
   /** @type {Promise<any>} */ (ipcRequest(harness.socket, message, { timeoutMs: 5000 }))
 
-const ask = (/** @type {Harness} */ harness, question = 'why?') =>
-  request(harness, { op: 'ask', question, timeoutMs: 3000 })
+const ask = (/** @type {Harness} */ harness, question = 'why?') => request(harness, { op: 'ask', question })
 
 const peerCount = async (/** @type {Harness} */ harness) => (await request(harness, { op: 'status' })).peers.length
 
@@ -175,16 +174,17 @@ test('invalid ask requests are refused', async () => {
   await online(alice)
   for (const fields of [
     {},
-    { question: '', timeoutMs: 10 },
-    { question: 7, timeoutMs: 10 },
-    { question: 'x'.repeat(QUESTION_MAX_CHARS + 1), timeoutMs: 10 },
-    { question: 'x' },
+    { question: '' },
+    { question: 7 },
+    { question: 'x'.repeat(QUESTION_MAX_CHARS + 1) },
     { question: 'x', timeoutMs: 0 },
     { question: 'x', timeoutMs: '10' },
+    { question: 'x', timeoutMs: null },
+    { question: 'x', timeoutMs: 86_400_001 },
   ]) {
     assert.deepEqual(await request(alice, { op: 'ask', ...fields }), { ok: false, error: 'bad_request' })
   }
-  const { results } = await request(alice, { op: 'ask', question: 'x', timeoutMs: ASK_TIMEOUT_MS * 100 })
+  const { results } = await request(alice, { op: 'ask', question: 'x' })
   assert.deepEqual(results, [])
 })
 
@@ -325,12 +325,24 @@ test('a limit in the marker applies to the next question, and one that is invali
   assert.deepEqual(await outcome(), ['answered', undefined])
   assert.equal(budget(), '0.03')
 
-  for (const maxUsdPerHour of ['0.05', 0, null]) {
+  for (const maxUsdPerHour of ['0.05', 0.009, null]) {
     writeMarker(bob.root, { ...marker, maxUsdPerHour })
     assert.deepEqual(await outcome(), ['declined', 'responder_error'])
   }
   assert.equal(existsSync(ran), false)
   assert.equal(bob.logs().filter(({ event }) => event === 'limit-invalid').length, 3)
+  // The same goes for the other limits.
+  for (const field of ['maxQuestionsPerMemberPerHour', 'maxConcurrentAnswers', 'maxAnswerSeconds']) {
+    writeMarker(bob.root, { ...marker, [field]: 0 })
+    assert.deepEqual(await outcome(), ['declined', 'responder_error'])
+    const { event, field: logged } = bob
+      .logs()
+      .filter((entry) => entry.event === 'limit-invalid')
+      .at(-1)
+    assert.deepEqual([event, logged], ['limit-invalid', field])
+  }
+  writeMarker(bob.root, marker)
+  assert.equal(existsSync(ran), false)
 
   assert.equal((await bob.run(['limit', '0.04'])).status, 0)
   assert.deepEqual(await outcome(), ['declined', 'rate_limited'])
@@ -374,19 +386,130 @@ test('a second stop during shutdown is ignored', async () => {
   )
 })
 
-test('stopping ends the processes a responder left running', async () => {
-  /** @type {import('node:child_process').ChildProcess | undefined} */
-  let child
+test('the limits on questions and on answers at a time apply to the next question', async () => {
+  const { alice, bob, marker, ran } = await pairWithClaude()
+  const outcome = async () => {
+    const [{ status, reason }] = (await ask(alice)).results
+    return reason ?? status
+  }
+  for (let i = 0; i < 2; i++) assert.equal(await outcome(), 'answered')
+  writeMarker(bob.root, { ...marker, maxQuestionsPerMemberPerHour: 2 })
+  assert.equal(await outcome(), 'rate_limited')
+  writeMarker(bob.root, { ...marker, maxQuestionsPerMemberPerHour: 3 })
+  assert.equal(await outcome(), 'answered')
+  writeMarker(bob.root, marker)
+  assert.equal(await outcome(), 'answered')
+
+  // From here on, `claude` leaves a line and hangs.
+  rmSync(ran)
+  const [bin] = String(bob.env.PATH).split(':')
+  writeFileSync(join(bin, 'claude'), `#!/bin/sh\necho x >> '${ran}'\nexec sleep 60\n`, { mode: 0o755 })
+  const started = () => (existsSync(ran) ? readFileSync(ran, 'utf8').length / 2 : 0)
+  writeMarker(bob.root, { ...marker, maxConcurrentAnswers: 1 })
+  // One runs and three wait.
+  const waiting = [1, 2, 3, 4].map(() => ask(alice))
+  await until(() => started() === 1)
+  await until(() => alice.logs().filter(({ event }) => event === 'question-out').length === 9)
+  assert.equal((await request(bob, { op: 'status' })).ok, true)
+  assert.equal(started(), 1)
+  assert.equal((await request(bob, { op: 'stop' })).ok, true)
+  await Promise.all(waiting)
+})
+
+test('the limit on the time of an answer reaches the responder of the next question', async () => {
+  /** @type {any[]} */
+  const given = []
+  const { alice, bob } = await pair(async (options) => {
+    given.push(options.timeoutMs)
+    return answers(options)
+  })
+  await ask(alice)
+  const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(bob.root))
+  writeMarker(bob.root, { ...marker, maxAnswerSeconds: 7 })
+  await ask(alice)
+  assert.deepEqual(given, [null, 7000])
+})
+
+test('a member that goes offline takes the processes that were answering it along', async () => {
+  /** @type {import('node:child_process').ChildProcess[]} */
+  const children = []
+  const { alice, bob, a } = await pair((options) => {
+    const spawnFn = /** @type {any} */ (
+      () => {
+        const child = /** @type {typeof spawn} */ (options.spawnFn)(
+          process.execPath,
+          ['-e', 'setInterval(() => {}, 1000)'],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        )
+        children.push(child)
+        return child
+      }
+    )
+    return runResponder({ ...options, spawnFn })
+  })
+  const asked = [ask(alice, 'one'), ask(alice, 'two')]
+  await until(() => children.length === 2)
+  await a.handle.stop('stopped')
+  await until(() => children.every(({ signalCode }) => signalCode === 'SIGTERM'))
+  for (const response of asked) assert.deepEqual(await response, { ok: false, error: 'stopped' })
+  // Each counts as an estimate.
+  await until(async () => (await request(bob, { op: 'status' })).spend.usdLastHour === 1.2)
+  assert.equal(bob.logs().filter(({ event }) => event === 'question-dropped').length, 2)
+  assert.ok(!bob.logs().some(({ event }) => event === 'decline-out'))
+})
+
+test('an answer that is ready after its asker has left is logged as not sent, with its cost', async () => {
+  /** @type {(() => void)[]} */
+  const finish = []
+  const { bob, alice, a } = await pair(
+    (options) => new Promise((resolve) => finish.push(() => resolve(answers(options)))),
+  )
+  assert.equal((await bob.run(['limit', '5'])).status, 0)
+  const asked = ask(alice)
+  await until(() => finish.length === 1)
+  await a.handle.stop('stopped')
+  await asked
+  await until(() => bob.logs().some(({ event }) => event === 'asker-left'))
+  finish[0]()
+  await until(() => bob.logs().some(({ event }) => event === 'answer-unsent'))
+  assert.equal(bob.logs().find(({ event }) => event === 'answer-unsent').usd, 0.01)
+  assert.ok(!bob.logs().some(({ event }) => event === 'answer-out'))
+})
+
+test('stopping ends every process that a responder left running', async () => {
+  /** @type {import('node:child_process').ChildProcess[]} */
+  const children = []
   const { alice, b } = await pair(async ({ spawnFn }) => {
-    child = /** @type {typeof spawn} */ (spawnFn)(process.execPath, ['-e', 'setInterval(() => {}, 1000)'])
+    const child = /** @type {typeof spawn} */ (spawnFn)(process.execPath, ['-e', 'setInterval(() => {}, 1000)'])
+    children.push(child)
     await closing(child)()
     throw new Error('killed')
   })
-  const asked = ask(alice)
-  await until(() => child?.pid)
+  const asked = [1, 2, 3].map(() => ask(alice))
+  await until(() => children.length === 3 && children.every(({ pid }) => pid))
   await b.handle.stop('stopped')
+  for (const response of asked) assert.equal((await response).results[0].status, 'left')
+  await until(() => children.every(({ signalCode }) => signalCode === 'SIGTERM'))
+})
+
+test('stopping also ends what a wrapper started, even when only that ignores SIGTERM', async () => {
+  const { alice, bob, ran } = await pairWithClaude()
+  const [bin] = String(bob.env.PATH).split(':')
+  const worker = `sh -c 'trap "" TERM; echo $$ > "$1"; for i in 1 2 3 4 5 6 7 8 9; do sleep 1; done' worker '${ran}'`
+  writeFileSync(join(bin, 'claude'), `#!/bin/sh\n${worker} &\nwait\n`, { mode: 0o755 })
+  const asked = ask(alice)
+  await until(() => existsSync(ran) && readFileSync(ran, 'utf8').endsWith('\n'))
+  const pid = Number(readFileSync(ran, 'utf8'))
+  assert.equal(process.kill(pid, 0), true)
+  assert.equal((await request(bob, { op: 'stop' })).ok, true)
   await asked
-  await until(() => child?.signalCode === 'SIGTERM')
+  await until(() => {
+    try {
+      return !process.kill(pid, 0)
+    } catch {
+      return true
+    }
+  }, 5000)
 })
 
 test('a process that ignores SIGTERM is killed 1 s later, before the node has stopped', async () => {
@@ -409,7 +532,6 @@ test('a process that ignores SIGTERM is killed 1 s later, before the node has st
   await b.handle.stop('stopped')
   const ms = performance.now() - startedAt
   assert.ok(ms >= 950 && ms < 3000, `${ms} ms`)
-  assert.equal(child?.killed, true)
   await until(() => child?.signalCode === 'SIGKILL')
   await asked
 })
@@ -438,12 +560,12 @@ test('a failing IPC operation is logged without its message', async (t) => {
   assert.doesNotMatch(alice.logText(), /why-marker/)
 })
 
-test('questions in flight are answered before the IPC server closes', async () => {
+test('a question in flight gets its response before the IPC server closes', async () => {
   const { alice, a } = await pair(() => new Promise(() => {}))
   const asked = ask(alice)
   await until(() => alice.logs().some(({ event }) => event === 'question-out'))
   await a.handle.stop('stopped')
-  assert.equal((await asked).results[0].status, 'timeout')
+  assert.deepEqual(await asked, { ok: false, error: 'stopped' })
 })
 
 test('shutdown finishes within 5 s when the transport hangs', async () => {

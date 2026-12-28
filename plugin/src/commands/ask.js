@@ -4,7 +4,7 @@ import {
   ASK_GIT_TIMEOUT_MS,
   ASK_MARGIN_MS,
   ASK_OUTPUT_MAX_CHARS,
-  ASK_TIMEOUT_MS,
+  ASK_TIMEOUT_MAX_MS,
   QUESTION_MAX_CHARS,
 } from '../config.js'
 
@@ -14,7 +14,7 @@ export const usage = 'usage: harness-collab ask [--timeout <ms>] [--] <question>
 /** @type {import('../cli.js').Command['parameters']} */
 export const parameters = [
   ['<question>', 'What to ask, in single quotes. After --, it may start with -'],
-  ['--timeout <ms>', `How long to wait for the answers. Default, and at most: ${ASK_TIMEOUT_MS}`],
+  ['--timeout <ms>', `Stop waiting after that long, at most ${ASK_TIMEOUT_MAX_MS}. Default: no time limit`],
 ]
 
 const NEW_LINES = /\r\n?|[\u2028\u2029]/g
@@ -47,7 +47,8 @@ const CUT = '| (answer cut here)'
 function parse(args) {
   const words = []
   let marked = false
-  let timeoutMs = ASK_TIMEOUT_MS
+  /** @type {number | undefined} */
+  let timeoutMs
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--' && words.length === 0) {
       words.push(...args.slice(i + 1))
@@ -60,7 +61,7 @@ function parse(args) {
       words.push(args[i])
       continue
     }
-    timeoutMs = Math.min(Number(value), ASK_TIMEOUT_MS)
+    timeoutMs = Math.min(Number(value), ASK_TIMEOUT_MAX_MS)
     if (inline === undefined) i++
   }
   const question = words.join(' ')
@@ -112,7 +113,7 @@ function fit(text, room) {
  * push out the answers of the others, or flood the agent that asked.
  *
  * @param {AskResult[]} results
- * @param {number} timeoutMs
+ * @param {number | undefined} timeoutMs
  * @param {Awaited<ReturnType<typeof loadChecks>>} checks
  * @returns {string[]}
  */
@@ -139,7 +140,7 @@ function blocks(results, timeoutMs, checks) {
 /**
  * @param {AskResult} result
  * @param {string} text the answer as it will be printed
- * @param {number} timeoutMs
+ * @param {number | undefined} timeoutMs
  * @param {Awaited<ReturnType<typeof loadChecks>>} checks
  */
 function block(result, text, timeoutMs, { displayDay, displayText, isDeclineReason }) {
@@ -152,12 +153,14 @@ function block(result, text, timeoutMs, { displayDay, displayText, isDeclineReas
   if (result.status === 'declined') {
     return `--- Declined by ${label}: ${isDeclineReason(result.reason) ? result.reason : 'unknown'} ---`
   }
-  return `--- No answer from ${label} within ${Math.ceil(timeoutMs / 1000)} s ---`
+  if (result.status === 'timeout' && timeoutMs !== undefined)
+    return `--- No answer from ${label} within ${Math.ceil(timeoutMs / 1000)} s ---`
+  return `--- No answer from ${label}: left without answering ---`
 }
 
 /**
  * @param {string} question
- * @param {number} timeoutMs
+ * @param {number | undefined} timeoutMs
  * @param {import('../cli.js').Io} io
  * @returns {Promise<string>} what to print
  */
@@ -172,9 +175,9 @@ async function consult(question, timeoutMs, io) {
 
   let response
   try {
-    const request = { op: 'ask', question, timeoutMs }
-    const options = { timeoutMs: timeoutMs + ASK_MARGIN_MS }
-    response = await ipcRequest(socketPath(harnessKey(root), io.env), request, options)
+    // Without a time limit, the node responds once every member has replied or left. One that ends closes the socket.
+    const options = { timeoutMs: timeoutMs === undefined ? null : timeoutMs + ASK_MARGIN_MS }
+    response = await ipcRequest(socketPath(harnessKey(root), io.env), { op: 'ask', question, timeoutMs }, options)
   } catch (error) {
     if (error instanceof IpcError) return OFFLINE
     throw error
@@ -188,8 +191,9 @@ async function consult(question, timeoutMs, io) {
   if (results.length === 0) return NO_PEERS
   const count = (/** @type {AskResult['status']} */ status) => results.filter((r) => r.status === status).length
   const shownId = checks.isQuestionId(id) ? id : 'unknown'
+  const timedOut = timeoutMs === undefined ? '' : `, ${count('timeout')} timed out`
   return [
-    `harness-collab: ${count('answered')} answered, ${count('declined')} declined, ${count('timeout')} timed out (question ${shownId})`,
+    `harness-collab: ${count('answered')} answered, ${count('declined')} declined, ${count('left')} left without answering${timedOut} (question ${shownId})`,
     ...(Number.isInteger(redactions) && Number(redactions) > 0 ? [removedNotice(Number(redactions))] : []),
     ...(shortened === true ? [SHORTENED] : []),
     ...blocks(results, timeoutMs, checks),

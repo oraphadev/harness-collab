@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { EventEmitter, getEventListeners, once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -11,13 +12,11 @@ import {
   buildResponderSettings,
   DEFAULT_DENY,
   ExcludeError,
-  hasInvalidLimit,
   invalidExcludes,
-  LimitError,
-  remainingBudget,
 } from '../plugin/src/responder/command.js'
 import { buildResponderPrompt } from '../plugin/src/responder/prompt.js'
-import { ResponderError, runResponder } from '../plugin/src/responder/run.js'
+import { killGroup, ResponderError, runResponder } from '../plugin/src/responder/run.js'
+import { fakeTimers, until } from './support/node.js'
 
 /** @type {string} */
 let base
@@ -69,6 +68,7 @@ function fakeSpawn(script, { dies = 'SIGTERM' } = {}) {
   /** @type {{ command: string, args: string[], options: any, child: FakeChild }[]} */
   const calls = []
   const spawnFn = (/** @type {string} */ command, /** @type {string[]} */ args, /** @type {object} */ options) => {
+    let dead = false
     const stream = () => Object.assign(new EventEmitter(), { destroy: () => {} })
     const child = /** @type {FakeChild} */ (
       Object.assign(new EventEmitter(), {
@@ -77,7 +77,9 @@ function fakeSpawn(script, { dies = 'SIGTERM' } = {}) {
         signals: /** @type {string[]} */ ([]),
         kill(/** @type {string} */ signal) {
           child.signals.push(signal)
-          if (signal === dies) queueMicrotask(() => child.emit('exit', null, signal))
+          if (signal !== dies || dead) return true
+          dead = true
+          queueMicrotask(() => child.emit('exit', null, signal))
           return true
         },
       })
@@ -98,8 +100,14 @@ const exits =
     child.emit('close', code, null)
   }
 
-const ask = (/** @type {any} */ spawnFn, extra = {}) =>
-  runResponder({ root: base, question: 'How are forms validated?', askerName: 'Alice', marker, spawnFn, ...extra })
+const ask = (/** @type {any} */ spawnFn, extra = {}) => {
+  const killFn = (/** @type {any} */ child, /** @type {string} */ signal) => child.kill(signal)
+  const question = 'How are forms validated?'
+  return runResponder({ root: base, question, askerName: 'Alice', marker, spawnFn, killFn, ...extra })
+}
+
+/** Lets what was scheduled for the next turn run, with or without fake timers. */
+const settled = () => new Promise((resolve) => setImmediate(resolve))
 
 test('args contain the read-only flag set, in order, and never Bash, Edit or Write', () => {
   const settings = buildResponderSettings({ exclude: [] })
@@ -139,34 +147,65 @@ test('args contain the read-only flag set, in order, and never Bash, Edit or Wri
 const budgetOf = (/** @type {string[]} */ args) =>
   args.includes('--max-budget-usd') ? args[args.indexOf('--max-budget-usd') + 1] : null
 
-test('a run has no budget by default, and what is left of the limit when there is one', async () => {
-  for (const [maxUsdPerHour, spentUsd, budget] of /** @type {const} */ ([
-    [undefined, 500, null],
-    [5, undefined, '5.00'],
-    [5, 4.42, '0.58'],
-    [0.3, 0.1, '0.20'],
-    // Never more than what is left.
-    [1, 0.335, '0.66'],
-    [5, 4.999, '0.01'],
-    [5, 7, '0.01'],
-    [0.001, 0, '0.01'],
+test('a run has no budget by default, and the one it is given otherwise', async () => {
+  for (const [maxBudgetUsd, budget] of /** @type {const} */ ([
+    [undefined, null],
+    [null, null],
+    [5, '5.00'],
+    [0.58, '0.58'],
+    [0.01, '0.01'],
   ])) {
     const fake = fakeSpawn(exits(JSON.stringify(result())))
-    await ask(fake.spawnFn, { marker: { ...marker, maxUsdPerHour }, spentUsd })
-    assert.equal(budgetOf(fake.calls[0].args), budget, `${maxUsdPerHour} ${spentUsd}`)
+    await ask(fake.spawnFn, { maxBudgetUsd })
+    assert.equal(budgetOf(fake.calls[0].args), budget, `${maxBudgetUsd}`)
   }
 })
 
-test('a limit that is not a number greater than 0 is an error, and nothing runs', async () => {
-  for (const maxUsdPerHour of [0, -1, '5', null, true, [], {}, Number.NaN, Number.POSITIVE_INFINITY]) {
-    assert.equal(hasInvalidLimit({ maxUsdPerHour }), true)
-    assert.throws(() => remainingBudget({ maxUsdPerHour }, 0), LimitError)
-    const fake = fakeSpawn(exits(JSON.stringify(result())))
-    await assert.rejects(ask(fake.spawnFn, { marker: { ...marker, maxUsdPerHour } }), { code: 'LIMIT_INVALID' })
-    assert.equal(fake.calls.length, 0)
-  }
-  assert.equal(hasInvalidLimit({}), false)
-  assert.equal(hasInvalidLimit({ maxUsdPerHour: 0.5 }), false)
+test('a run is never killed for taking long, unless it is given a time limit', async (t) => {
+  const { tick } = fakeTimers(t)
+  /** @type {(() => void)[]} */
+  const finish = []
+  const slow = fakeSpawn((child) => finish.push(() => exits(JSON.stringify(result()))(child)))
+  const answering = ask(slow.spawnFn)
+  await new Promise((resolve) => setImmediate(resolve))
+  tick(24 * 3_600_000)
+  assert.deepEqual(slow.calls[0].child.signals, [])
+  finish[0]()
+  assert.equal((await answering).meta.usd, 0.012)
+
+  const fake = fakeSpawn(hangs)
+  const killed = assert.rejects(ask(fake.spawnFn, { timeoutMs: 7000 }), {
+    code: 'TIMEOUT',
+    usd: null,
+  })
+  tick(6999)
+  assert.deepEqual(fake.calls[0].child.signals, [])
+  tick(1)
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM'])
+  await killed
+})
+
+test('the signal kills the run, whose cost is then unknown, and lets none start', async (t) => {
+  const { tick } = fakeTimers(t)
+  const controller = new AbortController()
+  const { signal } = controller
+  const fake = fakeSpawn(hangs, { dies: 'SIGKILL' })
+  const aborted = assert.rejects(ask(fake.spawnFn, { signal }), { code: 'ABORTED', usd: null })
+  controller.abort()
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM'])
+  tick(2000)
+  assert.deepEqual(fake.calls[0].child.signals.slice(0, 2), ['SIGTERM', 'SIGKILL'])
+  await aborted
+  await assert.rejects(ask(fake.spawnFn, { signal }), { code: 'ABORTED', usd: undefined })
+  assert.equal(fake.calls.length, 1)
+})
+
+test('a signal that comes after the end of the run does nothing', async () => {
+  const controller = new AbortController()
+  const fake = fakeSpawn(exits(JSON.stringify(result())))
+  await ask(fake.spawnFn, { signal: controller.signal })
+  controller.abort()
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGKILL'])
 })
 
 test('settings deny defaults plus marker excludes and disable hooks', () => {
@@ -456,24 +495,124 @@ test('the error message quotes neither the question nor the output; stderr is a 
   })
 })
 
-test('a timeout sends SIGTERM only when that is enough', async () => {
+test('once a run that was stopped exits, what it started is killed at once', async () => {
   const fake = fakeSpawn(hangs)
   await assert.rejects(ask(fake.spawnFn, { timeoutMs: 10 }), { code: 'TIMEOUT' })
-  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM'])
-})
-
-test('a child that ignores SIGTERM gets SIGKILL two seconds later', async () => {
-  const fake = fakeSpawn(hangs, { dies: 'SIGKILL' })
-  const started = Date.now()
-  await assert.rejects(ask(fake.spawnFn, { timeoutMs: 10 }), { code: 'TIMEOUT' })
   assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM', 'SIGKILL'])
-  assert.ok(Date.now() - started >= 1900)
 })
 
-test('times out when the child has exited but its output never closes', async () => {
-  const fake = fakeSpawn((child) => child.emit('exit', 0, null))
-  await assert.rejects(ask(fake.spawnFn, { timeoutMs: 10 }), { code: 'TIMEOUT' })
-  assert.deepEqual(fake.calls[0].child.signals, [])
+test('a child that ignores SIGTERM gets SIGKILL two seconds later', async (t) => {
+  const { tick } = fakeTimers(t)
+  const fake = fakeSpawn(hangs, { dies: 'SIGKILL' })
+  const killed = assert.rejects(ask(fake.spawnFn, { timeoutMs: 10 }), { code: 'TIMEOUT' })
+  tick(10 + 1999)
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM'])
+  tick(1)
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM', 'SIGKILL'])
+  await killed
+})
+
+test('a run ends one second after its process, whoever still holds its output open', async (t) => {
+  const { tick } = fakeTimers(t)
+  /** @type {string[]} */
+  const destroyed = []
+  const leaves = (/** @type {number} */ code) => (/** @type {FakeChild} */ child) => {
+    child.stdout.destroy = () => destroyed.push('stdout')
+    child.stderr.destroy = () => destroyed.push('stderr')
+    child.stdout.emit('data', Buffer.from(JSON.stringify(result())))
+    child.emit('exit', code, null)
+  }
+  const controller = new AbortController()
+  const fake = fakeSpawn(leaves(0))
+  let done = false
+  const answering = ask(fake.spawnFn, { timeoutMs: 500, signal: controller.signal }).finally(() => {
+    done = true
+  })
+  await settled()
+  // It is over, so neither its time limit nor its asker can turn the answer into a failure.
+  tick(999)
+  controller.abort()
+  await settled()
+  assert.deepEqual([done, destroyed], [false, []])
+  tick(1)
+  assert.equal((await answering).meta.usd, 0.012)
+  assert.deepEqual(destroyed, ['stdout', 'stderr'])
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGKILL'])
+
+  const failing = assert.rejects(ask(fakeSpawn(leaves(1)).spawnFn), { code: 'CLAUDE_ERROR', usd: 0.012 })
+  await settled()
+  tick(1000)
+  await failing
+})
+
+/** A `claude` that is this shell script, on a PATH of its own. @param {string} script */
+function scripted(script) {
+  const bin = mkdtempSync(join(base, 'bin-'))
+  writeFileSync(join(bin, 'claude'), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
+  return { ...process.env, PATH: `${bin}:${process.env.PATH}` }
+}
+
+const isRunning = (/** @type {number} */ pid) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+for (const [name, end, code] of /** @type {const} */ ([
+  ['gives its answer', `echo '${JSON.stringify(result())}'`, null],
+  ['fails', 'exit 3', 'CLAUDE_ERROR'],
+  ['is killed from outside', 'kill -9 $$', 'CLAUDE_ERROR'],
+])) {
+  test(`when claude ${name} and leaves something running, that ends too`, async () => {
+    const pidFile = join(mkdtempSync(join(base, 'run-')), 'pid')
+    const env = scripted(`sleep 9 &\necho $! > '${pidFile}'\n${end}`)
+    const running = runResponder({ root: base, question: 'q', askerName: 'Alice', marker, env })
+    if (code === null) assert.equal((await running).body, 'Validate on blur (CLAUDE.md:7).')
+    else await assert.rejects(running, { code })
+    const pid = Number(readFileSync(pidFile, 'utf8'))
+    await until(() => !isRunning(pid), 5000)
+  })
+}
+
+for (const [name, trap] of [
+  ['the real process behind a wrapper', ''],
+  ['one that ignores SIGTERM', 'trap "" TERM; '],
+]) {
+  // The workers end by themselves after a while, so that a failure leaves nothing behind.
+  test(`stopping a run also ends ${name}`, async () => {
+    const pidFile = join(mkdtempSync(join(base, 'run-')), 'pid')
+    const env = scripted(
+      `sh -c '${trap}echo $$ > "$1"; for i in 1 2 3 4 5 6 7 8 9; do sleep 1; done' worker '${pidFile}' &\nwait`,
+    )
+    const controller = new AbortController()
+    const { signal } = controller
+    const options = { root: base, question: 'q', askerName: 'Alice', marker, env, signal }
+    const aborted = assert.rejects(runResponder(options), { code: 'ABORTED' })
+    await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').endsWith('\n'))
+    const pid = Number(readFileSync(pidFile, 'utf8'))
+    assert.ok(isRunning(pid))
+    controller.abort()
+    await aborted
+    await until(() => !isRunning(pid), 5000)
+  })
+}
+
+test('a process group that is gone, or never was, is not an error', async () => {
+  killGroup({ pid: undefined }, 'SIGTERM')
+  const child = spawn(process.execPath, ['-e', ''], { detached: true })
+  await once(child, 'close')
+  killGroup(child, 'SIGTERM')
+})
+
+test('nothing is left listening to the signal when a run ends', async () => {
+  const { signal } = new AbortController()
+  await ask(fakeSpawn(exits(JSON.stringify(result()))).spawnFn, { signal })
+  await assert.rejects(ask(fakeSpawn(exits('', 1)).spawnFn, { signal }))
+  await assert.rejects(ask(fakeSpawn(enoent).spawnFn, { signal }))
+  assert.equal(getEventListeners(signal, 'abort').length, 0)
 })
 
 test('kills the child and rejects with BAD_OUTPUT beyond 1 MB of stdout', async () => {
@@ -481,5 +620,5 @@ test('kills the child and rejects with BAD_OUTPUT beyond 1 MB of stdout', async 
     for (let i = 0; i < 17; i++) child.stdout.emit('data', Buffer.alloc(65_536, 'a'))
   })
   await assert.rejects(ask(fake.spawnFn), { code: 'BAD_OUTPUT' })
-  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM'])
+  assert.deepEqual(fake.calls[0].child.signals, ['SIGTERM', 'SIGKILL'])
 })

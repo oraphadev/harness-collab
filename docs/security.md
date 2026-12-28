@@ -9,7 +9,7 @@ Everyone who holds the invite code is a full member. The design assumes a team w
 ## What a peer can do
 
 - **Ask questions.** A read-only agent on your machine answers them from the files in your harness directory. If Claude Code keeps automatic memory for the project, in `~/.claude/projects/<project>/memory`, the agent reads that too, although it is outside the directory.
-- **Use your Claude usage.** There is no spending limit [unless you set one](#known-limits).
+- **Use your Claude usage and your machine.** By default nothing limits how much, how often or how many answers at once. [You can set limits](#known-limits).
 - **See your network presence:** the name you chose, which only members receive, your public key and its fingerprint, when you are online, your IP address, and how long each of your answers took and what it cost.
 - **Read your questions.** Each one goes to every member online, after the [filter](#known-limits).
 
@@ -92,23 +92,33 @@ What the responder may read matters more than the filter. Exclude what should no
 
 **Symbolic links are verified only in part.** An end-to-end test puts two links in the harness, one to a file and one to a directory outside it, and asks for the content by the path of the links. Both reads were denied, and nothing of the content came back. A link to a file inside the harness that the deny list covers, under a name that it does not cover, has not been tested.
 
-**The invite code is the only credential.** Whoever holds it is a full member. In 0.2.0 it cannot be rotated, and a member cannot be removed. If it leaks, every member runs `/harness-collab:disconnect`, and one creates a new network and shares the new code. When an agent shows or receives the code, it is also in the transcript of that session.
+**The invite code is the only credential.** Whoever holds it is a full member. It cannot be rotated, and a member cannot be removed. If it leaks, every member runs `/harness-collab:disconnect`, and one creates a new network and shares the new code. When an agent shows or receives the code, it is also in the transcript of that session.
 
 **Names prove nothing.** Each member chooses a name, and two may use the same one. The identity is the key, shown as a short fingerprint in brackets. The fingerprint is only 32 bits of the key, so a member willing to spend computing effort can produce a key with the same one. `harness-collab status --json` shows the full public key of each member. Names are also shown to your agent at the start of each session. Their characters are restricted, but a name can still be a misleading phrase.
 
 **The new member mark is a hint.** It means that your node first saw that key in the last 7 days. Going offline and coming back does not reset it. It appears on everyone when you have just joined, on a member who left and joined again, because that creates a new identity, and on one who was forgotten after 30 days without contact. The list of known members also has a limit. It holds up to 500: when it is full, a new member takes the place of the one seen longest ago that is not online, and that one returns marked as new. Someone with the invite code could cause this on purpose by joining with many identities. That is one more reason to act on fingerprints, not on the mark alone. The sign to act on is a fingerprint that nobody in your team recognizes. Each member can read their own with `harness-collab whoami`.
 
-**Members can spend your Claude usage, with no limit by default.** While you are online, anyone who holds the invite code can make your machine run `claude` on your account, again and again. Without a spending limit, only this bounds it:
+**By default, nothing limits what members can make your machine do.** While you are online, anyone who holds the invite code can make your machine run any number of `claude` processes at once, for as long as they take, again and again, on your account. That can use up your Claude usage, and the memory and processor of the machine. There is no limit on spending, on questions per hour, on answers at a time, or on the time of an answer.
 
-- your machine writes one answer at a time, with up to 3 questions waiting;
-- a run is stopped after 120 seconds;
-- the limit of 20 questions per peer per hour. It holds back a colleague whose agent asks too much, not somebody hostile: a new identity costs nothing, and each one gets its own 20.
+The only thing that still bounds the traffic is the flood guard of each connection: more than 100 messages within 10 seconds close it. That is no protection against somebody hostile. It leaves room for dozens of questions at once, a new identity costs nothing, and each one has a connection of its own. When a connection closes, the responders that were answering that member are ended, unless there is a spending limit.
 
-So a hostile holder of the code can keep your machine answering for as long as you are online. **Set a limit if the code is shared beyond people you trust:** `harness-collab limit <amount>`, or `/harness-collab:connect --max-usd-per-hour <amount>`. It counts all peers together, so new identities do not get around it.
+This is a choice for a team that trusts each other. **When the invite code goes beyond people you trust, set these three limits:**
 
-With a limit, questions are declined once the last 60 minutes have cost that much, and each run gets only what is left as its budget. The count is exact for runs that report their cost. How close to its budget Claude Code stops a run was not measured. A run that is killed at the timeout, or that reports no cost, counts as 0.60 USD. That is an estimate, and can be lower than what the run really cost, so with such runs the real total can pass the limit, and by more with a costly `model`. `harness-collab status` says when the total includes estimates. A `maxUsdPerHour` that is not a number greater than 0 stops all answers until you fix it.
+- `maxConcurrentAnswers`, how many responders run at a time, for all members together. It protects the machine;
+- `maxAnswerSeconds`, after how long a responder is stopped. Without it, one that hangs keeps its place until its asker leaves, and with a spending limit until your node stops;
+- a spending limit, with `harness-collab limit <amount>` or `/harness-collab:connect --max-usd-per-hour <amount>`. It counts all members together, so new identities do not get around it.
 
-One member can use up the whole limit, and then everyone is declined until the last hour is below it again. The count is kept in memory, so restarting the node resets it. `harness-collab status` shows it, with or without a limit. To stop at once, close the responsible session or disconnect.
+`maxQuestionsPerMemberPerHour` holds back a colleague whose agent asks too much, not somebody hostile: each new identity gets its own count. The fields are in the [configuration](cli.md#configuration). While a limit is not valid, every new question is declined, but those that were already waiting are still answered under the limits they arrived with. To stop them too, disconnect. `harness-collab status` warns about it, and `harness-collab limit` prints the ones that apply. A misspelled field is not reported: it means no limit.
+
+With a spending limit, questions are declined once the last 60 minutes have cost that much. Each run is given what is left of the limit, so further questions wait until it ends, and runs that overlap cannot be given more than the limit together. A run that hangs then keeps everybody waiting until your node stops, so set `maxAnswerSeconds` as well. The count is exact for runs that report their cost. How close to its budget Claude Code stops a run was not measured. A run goes on when its asker leaves, so nobody gets past the limit by disconnecting.
+
+**The limit protects against overuse, and it has a gap.** A run that `maxAnswerSeconds` stops, or that ends without reporting a cost, counts as 0.60 USD, whatever it really cost. That is the remaining way for the real cost to pass the limit: a member can ask for something so long that every run is stopped before it ends. The estimate can be lower than the real cost, by more with a costly `model`, and by less with a shorter `maxAnswerSeconds`. `harness-collab status` says when the total includes estimates.
+
+Up to 100 questions wait, for all members together. One member can fill that queue, and then the others are declined as `busy` until there is room or that member goes offline.
+
+One member can use up the whole limit, and then everyone is declined until the last hour is below it again. The count is kept in memory, so restarting the node resets it. `harness-collab status` shows it, with or without a limit. To stop at once, close the responsible session or disconnect: that ends every responder. Only a node that is killed with `SIGKILL`, or that crashes hard, cannot do that: its responders then run on, with no time limit, until they finish. End those `claude` processes yourself.
+
+**A member can keep your agent waiting.** `ask` has no time limit by default, and your agent holds its first code edit until it ends. A member that stays online and never answers, because its responder hangs or on purpose, holds it for as long as it stays connected. Your session is not blocked: tell the agent to go on without the answers. They would still be untrusted notes, so nothing depends on them.
 
 **Strangers can be a nuisance.** The discovery network sees the topic of your network and the IP addresses that announce it. Someone who learns the topic, without the invite code, can observe that a node exists at an IP address, with its public key, and when it is online. They cannot learn the owner name, which is sent only to a peer that has proved it holds the code. They can connect to every node that is online, and so learn their public keys and IP addresses, which can include addresses on their local networks, and roughly how many are online. They cannot ask, answer, or see questions or answers. They cannot get any member's name, or anything about members who are offline, except that the discovery network may still list the public key of one that went offline shortly before.
 
@@ -120,7 +130,7 @@ They can also connect and occupy the 16 places for connections that have not com
 
 **The log is plain text.** Questions, as they were sent and received, are kept in full on your disk, in a file only your user can read, until you disconnect.
 
-**Other users of the computer can read process arguments.** The files with the keys, the invite code and the log are readable only by you, but on a default macOS or Linux system any local user can list the arguments of running processes. Those include the invite code while `harness-collab join` runs, your question before the filter while `harness-collab ask` runs, and the question of a peer while the responder runs, for up to 120 seconds. This matters on a shared machine.
+**Other users of the computer can read process arguments.** The files with the keys, the invite code and the log are readable only by you, but on a default macOS or Linux system any local user can list the arguments of running processes. Those include the invite code while `harness-collab join` runs, your question before the filter while `harness-collab ask` runs, and the question of a peer for as long as the responder runs. This matters on a shared machine.
 
 **Moving or deleting a harness leaves its keys behind.** The invite code, the identity and the log stay under the old path until you [remove them](troubleshooting.md#a-harness-that-was-moved-or-deleted).
 
@@ -137,7 +147,8 @@ They can also connect and occupy the 16 places for connections that have not com
 | Reading a sensitive file | Default deny list, plus your exclusions. An exclusion that cannot be applied stops all answers. |
 | Someone with the code posing as a member | A new key shows up as a new member with its own fingerprint, even under a known name. |
 | A leaked invite code | Create a new network. The log records the members that connected while you were online. |
-| Excessive use | One responder at a time, a short queue, a timeout and an hourly limit per peer, which new identities get around. No spending limit by default: the owner can [set one](#known-limits) for all peers together. |
+| Excessive use | Not limited by default, except for the flood guard of each connection. Without a spending limit, responders are ended when their asker leaves. The owner can [set limits](#known-limits) on spending, on answers at a time, on the time of an answer, and on questions per member per hour, which new identities get around. |
+| A member that never answers | Not treated: `ask` waits while that member is connected. The person can tell the agent to go on. |
 | Eavesdropping | Connections are encrypted end to end, and the peer's key is authenticated. |
 | Replaying a proof of membership | Each proof is valid for one connection and one sender. |
 | Malformed or oversized messages | They are checked at one place, and end the connection. |

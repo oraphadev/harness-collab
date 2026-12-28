@@ -53,7 +53,7 @@ HARNESS_COLLAB_HOME="$HC_TRY/bob-home" claude --plugin-dir "$HC_PLUGIN"
 
 They usually find each other within 45 seconds, over the real discovery network. `/harness-collab:status` then lists the other one as online and as a new member. Ask Alice's agent: "Ask the network what the rule for invoice numbers is".
 
-**Every question starts a real `claude` on your own account,** because here you are also the member who answers. The sessions use it too. There is no spending limit unless you set one with `harness-collab limit <amount>`.
+**Every question starts a real `claude` on your own account,** because here you are also the member who answers. The sessions use it too. Nothing limits that unless you set a limit: `harness-collab limit <amount>` for spending, and the other [limits](docs/cli.md#configuration) by hand.
 
 To test without any of that, skip the sessions and run the commands yourself, with the same `HARNESS_COLLAB_HOME` in front of each one, and in the directory of the harness it is for:
 
@@ -77,7 +77,8 @@ When you are done, run `/harness-collab:disconnect` or `harness-collab leave` on
 | What the agent is told about the network | `plugin/src/context.js` |
 | What the responder may read, and how it runs | `plugin/src/responder/command.js`. What it is told is in `plugin/src/responder/prompt.js` |
 | What counts as a secret | `plugin/src/redact.js`, and the lists in [docs/security.md](docs/security.md#known-limits) |
-| A limit | `plugin/src/config.js`, and the table in [docs/protocol.md](docs/protocol.md#limits) |
+| A limit that is always there | `plugin/src/config.js`, and the table in [docs/protocol.md](docs/protocol.md#limits) |
+| A limit that the owner may set | `plugin/src/answer-limits.js`, and the table in [docs/cli.md](docs/cli.md#configuration) |
 | The messages between machines | `plugin/src/protocol.js`, `plugin/src/handshake.js` and [docs/protocol.md](docs/protocol.md) |
 | A check of the doctor | `plugin/src/commands/doctor.js`, and its entry in [docs/troubleshooting.md](docs/troubleshooting.md#checks-of-the-doctor) |
 

@@ -285,7 +285,7 @@ describe('doctor', () => {
     })
   })
 
-  test('a limit that is not a number greater than 0 fails the link check', async () => {
+  test('a limit that is not a number of at least 0.01 fails the link check', async () => {
     const alice = linked()
     const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
     writeMarker(alice.root, { ...marker, maxUsdPerHour: '5' })
@@ -294,11 +294,33 @@ describe('doctor', () => {
     assert.deepEqual(checks.link, {
       name: 'link',
       status: 'fail',
-      detail: 'maxUsdPerHour is not a number greater than 0',
+      detail: 'maxUsdPerHour is not a number of at least 0.01',
       fix: 'harness-collab limit <usd-per-hour>, or harness-collab limit off',
     })
     writeMarker(alice.root, { ...marker, maxUsdPerHour: 5 })
     assert.equal((await report(alice)).checks.link.status, 'ok')
+  })
+
+  test('any other limit that is not one fails the link check too, and the fix is to edit it', async () => {
+    const alice = linked()
+    const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
+    for (const [field, rule] of [
+      ['maxQuestionsPerMemberPerHour', 'a whole number from 1 to 10000'],
+      ['maxConcurrentAnswers', 'a whole number from 1 to 100'],
+      ['maxAnswerSeconds', 'a whole number from 1 to 86400'],
+    ]) {
+      writeMarker(alice.root, { ...marker, [field]: '5' })
+      const { status, checks } = await report(alice)
+      assert.equal(status, 1)
+      assert.deepEqual(checks.link, {
+        name: 'link',
+        status: 'fail',
+        detail: `${field} is not ${rule}`,
+        fix: `edit "${field}" in .claude/harness-collab.local.json, or remove it for no limit`,
+      })
+      writeMarker(alice.root, { ...marker, [field]: 5 })
+      assert.equal((await report(alice)).checks.link.status, 'ok')
+    }
   })
 
   test('an unlinked harness is ok', async () => {

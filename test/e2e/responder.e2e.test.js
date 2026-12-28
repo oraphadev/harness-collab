@@ -99,6 +99,8 @@ async function askCopy(t, question, { prepare, exclude = [], addDirs } = {}) {
       marker: { ...marker, exclude },
       addDirs,
       spawnFn: spy,
+      // Nothing else would end a run that hangs: the timeout of a test does not stop the process it started.
+      timeoutMs: 120_000,
     })
     t.diagnostic(`body: ${JSON.stringify(answer.body)}`)
     t.diagnostic(`meta: ${JSON.stringify(answer.meta)} kinds: ${JSON.stringify(answer.redactedKinds)}`)

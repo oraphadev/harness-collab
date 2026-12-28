@@ -6,7 +6,7 @@
   },
   "scripts": {
     "postinstall": "npm ci --prefix plugin --ignore-scripts",
-    "test": "node --test test/*.test.js",
+    "test": "node --test --test-timeout=120000 test/*.test.js",
     "e2e": "HC_E2E=1 node --test test/e2e/*.test.js",
     "lint": "biome check .",
     "format": "biome check --write .",
