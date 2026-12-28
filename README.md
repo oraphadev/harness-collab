@@ -11,7 +11,7 @@ A Claude Code plugin that links your team's harnesses: the projects where each o
 Your agent asks, a read-only agent on each teammate's machine answers, and nobody is interrupted.
 
 [![CI](https://github.com/oraphadev/harness-collab/actions/workflows/ci.yml/badge.svg)](https://github.com/oraphadev/harness-collab/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/oraphadev/harness-collab?label=release&color=0d9488)](https://github.com/oraphadev/harness-collab/releases)
+[![Release](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Foraphadev%2Fharness-collab%2Fmain%2Fplugin%2F.claude-plugin%2Fplugin.json&query=%24.version&prefix=v&label=release&color=0d9488)](https://github.com/oraphadev/harness-collab/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node >= 22.14](https://img.shields.io/badge/node-%3E%3D22.14-brightgreen.svg)](https://nodejs.org)
 
