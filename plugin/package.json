@@ -1,0 +1,11 @@
+{
+  "name": "harness-collab-plugin",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.14 <23 || >=23.6"
+  },
+  "dependencies": {
+    "hyperswarm": "4.17.2"
+  }
+}

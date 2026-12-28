@@ -1,0 +1,59 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste an invite code (it starts with `hc_`).** Whoever has it can join your network and ask your harness questions.
+
+        For a security problem, do not use this form. [Report it privately](https://github.com/oraphadev/harness-collab/security/advisories/new).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, and what you got instead. Include the exact message.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run /harness-collab:start
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of the doctor
+      description: Ask the agent to run `harness-collab doctor --json`. Paths may show your user name, so edit them if you prefer.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of the status
+      description: Optional, because it needs a working installation. Ask the agent to run `harness-collab status`. It shows the names of your teammates, so replace them.
+      render: text
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.2 on Apple silicon, or Ubuntu 24.04 on x64
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: For a connection problem, the result of `harness-collab probe` and the kind of networks (home, office, VPN).
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: Before you submit
+      options:
+        - label: This report has no invite code, key, token or password.
+          required: true

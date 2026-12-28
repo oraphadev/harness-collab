@@ -1,0 +1,18 @@
+#!/usr/bin/env node
+// CommonJS on purpose: Node releases before 20.10 cannot load an extensionless ES module.
+import('../src/node-version.js')
+  .then(async ({ checkNodeVersion }) => {
+    // Before anything else is loaded.
+    if (!checkNodeVersion(process.argv[2])) {
+      process.exitCode = 1
+      return
+    }
+    const { main } = await import('../src/cli.js')
+    process.exitCode = await main(process.argv.slice(2))
+  })
+  .catch((error) => {
+    // A coding agent runs `ask` during its task, which must go on whatever is broken here.
+    if (process.argv[2] === 'ask') return
+    console.error(error)
+    process.exitCode = 1
+  })

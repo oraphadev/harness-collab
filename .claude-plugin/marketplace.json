@@ -1,0 +1,14 @@
+{
+  "name": "harness-collab",
+  "owner": { "name": "oraphadev", "url": "https://github.com/oraphadev" },
+  "metadata": { "description": "Peer-to-peer collaboration between Claude Code harnesses." },
+  "plugins": [
+    {
+      "name": "harness-collab",
+      "source": "./plugin",
+      "description": "Your agent asks your teammates' agents what they already know about the code. Peer to peer, read-only, no server.",
+      "category": "productivity",
+      "homepage": "https://github.com/oraphadev/harness-collab"
+    }
+  ]
+}

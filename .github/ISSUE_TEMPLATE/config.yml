@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ask a question
+    url: https://github.com/oraphadev/harness-collab/discussions
+    about: How to use it, ideas, and anything that is not a bug.
+  - name: Report a vulnerability
+    url: https://github.com/oraphadev/harness-collab/security/advisories/new
+    about: Report security problems privately, not in an issue.
+  - name: Troubleshooting
+    url: https://github.com/oraphadev/harness-collab/blob/main/docs/troubleshooting.md
+    about: Common messages, with their cause and fix.

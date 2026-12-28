@@ -1,0 +1,22 @@
+{
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.14 <23 || >=23.6"
+  },
+  "scripts": {
+    "postinstall": "npm ci --prefix plugin --ignore-scripts",
+    "test": "node --test test/*.test.js",
+    "e2e": "HC_E2E=1 node --test test/e2e/*.test.js",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc -p tsconfig.json",
+    "validate": "claude plugin validate . --strict && claude plugin validate plugin --strict",
+    "check": "npm run lint && npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "20.19.43",
+    "typescript": "7.1.2"
+  }
+}
