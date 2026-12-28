@@ -82,8 +82,9 @@ Commands talk to the node through a Unix socket. When you are online, this shows
 
 `linked` and `unlinked` are both fine.
 
-- `the link is incomplete`: the marker in the project and the keys on the machine do not match. The fix it prints is `Run /harness-collab:disconnect to repair it. Then run /harness-collab:start or /harness-collab:connect.` This happens when the project directory is moved, when one of the two is deleted, or when an edit leaves the marker invalid. If you edited `.claude/harness-collab.local.json`, fix it. Otherwise run `/harness-collab:disconnect`, then `/harness-collab:start`, or `/harness-collab:connect` with the code to go back to your team's network. If the directory was moved, moving it back also repairs the link. Otherwise the keys and the log stay under the old path: [remove them](#a-harness-that-was-moved-or-deleted).
+- `the link is incomplete`: the marker in the project and the keys on the machine do not match. The fix it prints is `Run /harness-collab:disconnect to repair it. Then run /harness-collab:start or /harness-collab:connect.` This happens when the project directory is moved, when one of the two is deleted, or when an edit leaves the marker invalid. If you edited `.claude/harness-collab.local.json`, fix it. Otherwise run `/harness-collab:disconnect`, then `/harness-collab:connect` with the code to go back to your team's network, or `/harness-collab:start` to create a new one. If the directory was moved, moving it back also repairs the link. Otherwise the keys and the log stay under the old path: [remove them](#a-harness-that-was-moved-or-deleted).
 - `exclude entry 1 cannot be applied`: the node declines every question until you fix it. The fix it prints is `edit "exclude" in .claude/harness-collab.local.json (entries are patterns relative to the harness, without parentheses, line breaks, "." or ".." segments, "//", "~" or a leading "/")`. The number is the position in the list. See [the exact rules](#exclude-entry-1-cannot-be-applied-questions-are-being-declined).
+- `maxUsdPerHour is not a number greater than 0`: the node declines every question until you fix it. The fix it prints is `harness-collab limit <usd-per-hour>, or harness-collab limit off`. See [that message](#maxusdperhour-is-not-a-number-greater-than-0-questions-are-being-declined).
 - `git did not answer; using the current directory`, after any of these: git took too long, so the check may have looked at a subdirectory instead of the harness. Run `git status` to see what stops it.
 - `the working directory cannot be read`: run it from your project directory.
 
@@ -121,7 +122,7 @@ The directory is not linked, or its link is incomplete. Run `/harness-collab:sta
 
 ### `harness-collab: offline on this machine (no responsible session). Proceed without it.`
 
-No node answered. Run `/harness-collab:start`. If you believe you are online, check that all sessions have the same `HARNESS_COLLAB_HOME`.
+No node answered. Run `/harness-collab:connect`. If you believe you are online, check that all sessions have the same `HARNESS_COLLAB_HOME`.
 
 ### `harness-collab: no peers online. Proceed without it.`
 
@@ -165,10 +166,10 @@ The teammate's node refused, and gives a reason:
 
 | Reason | What to do |
 | --- | --- |
-| `rate_limited` | You reached the hourly limit for that member, or it reached its hourly spending bound. Wait. |
+| `rate_limited` | You reached the hourly limit for that member, or it reached the hourly spending limit that its owner set. Wait. |
 | `busy` | It has too many questions waiting, or yours waited too long there. Ask again in a few minutes. |
 | `too_large` | Shorten the question. |
-| `responder_error` | The run failed on their side. They should run the doctor, and look for `responder-failed`, `handler-failed`, `marker-unreadable` or `exclude-invalid` in their log. |
+| `responder_error` | The run failed on their side. They should run the doctor, and look for `responder-failed`, `handler-failed`, `marker-unreadable`, `exclude-invalid` or `limit-invalid` in their log. |
 
 ### `No answer from`
 
@@ -186,7 +187,7 @@ See the [`link`](#link) check.
 
 ### `node: offline`
 
-The harness is linked, but no session is responsible for it now. Run `/harness-collab:start`. A new session also shows `harness-collab: offline, run /harness-collab:start to go online`. If you just ran it, read the output of its background command.
+The harness is linked, but no session is responsible for it now. Run `/harness-collab:connect`, which needs no code here. This is also what you see after `/harness-collab:start`, which creates the network and does not go online. A new session also shows `harness-collab: offline, run /harness-collab:connect to go online`. If you just ran it, read the output of its background command.
 
 If you went offline while Claude Code kept running, a program that launched it may have exited: see [the lifetime of the node](security.md#known-limits).
 
@@ -198,13 +199,19 @@ Claude Code was probably killed just as the node started, or `ps` failed then, s
 
 A pattern in `exclude`, in `.claude/harness-collab.local.json`, cannot be turned into a deny rule. Your node declines every question, so that nothing you meant to exclude is read. Fix the entry in that position. An entry is refused when it is blank, has spaces around it, starts with `/` or `~`, has a `.` or `..` segment or an empty one (`//`), contains a parenthesis or a line break, or ends with a backslash. Write a pattern relative to the harness, such as `customers/**` or `*.csv`. The next question uses the new list, with no restart.
 
+### `maxUsdPerHour is not a number greater than 0; questions are being declined`
+
+The field `maxUsdPerHour`, in `.claude/harness-collab.local.json`, is there but is not a limit: it may be in quotes, zero, negative or `null`. Your node declines every question, because it cannot tell how much you meant to allow, and writes `limit-invalid` in the log. Set it again with `harness-collab limit <usd-per-hour>`, or remove it with `harness-collab limit off`. The next question uses the new value, with no restart.
+
+`harness-collab limit` without an argument says the same, and exits with 1.
+
 ### `spend:`
 
-What answering has cost in the last hour, and the bound. At the bound, your node declines every question as `rate_limited`, and writes `spend-limit` in the log. It answers again as the older answers leave the last hour.
+What answering has cost in the last hour, then `(no limit)`, or the limit when you [set one](cli.md#configuration). At the limit, your node declines every question as `rate_limited`, and writes `spend-limit` in the log. It answers again as the older answers leave the last hour. With only a cent or two left of the limit, a run can start, stop at its budget and be declined as `responder_error`.
 
-The line ends with `(includes estimates for runs that reported no cost)` when the total is not exact. In `--json`, `spend.estimated` is then `true`. Each of those runs counts as 0.60 USD, the cap of one answer, so five of them reach the bound.
+The line ends with `(includes estimates for runs that reported no cost)` when the total is not exact. In `--json`, `spend.estimated` is then `true`. Each of those runs counts as 0.60 USD, an estimate.
 
-If your teammates get `rate_limited` and the spending is at the bound with estimates in it, `claude` is probably failing or timing out on this machine. Run `harness-collab doctor`, and look for `responder-failed` and `handler-failed` in [the log](#the-log). The estimates leave the count after an hour, or when the node restarts.
+If your teammates get `rate_limited` and the spending is at your limit with estimates in it, `claude` is probably failing or timing out on this machine. Run `harness-collab doctor`, and look for `responder-failed` and `handler-failed` in [the log](#the-log). The estimates leave the count after an hour, or when the node restarts.
 
 ### `peers online (0): none`
 
@@ -224,7 +231,7 @@ Closing a session and coming back does not cause it. Names are self-declared, so
 
 ### `already online in session`
 
-Another session of this harness is responsible, and any session can ask through it. To move the responsibility, close that session, then run `/harness-collab:start` here.
+Another session of this harness is responsible, and any session can ask through it. To move the responsibility, close that session, then run `/harness-collab:connect` here.
 
 ### `Runtime dependencies are missing. Run: harness-collab setup`
 
@@ -236,7 +243,11 @@ The runtime dependency is installed, but Node.js could not load it. The message 
 
 ### `already linked to network`
 
-`init` creates networks, and this harness already has one. Use `/harness-collab:start` to go online.
+`init` creates networks, and this harness already has one. Use `/harness-collab:connect` to go online.
+
+### `the limit must be a plain number from 0.01 to 10000`
+
+`harness-collab limit` takes digits, with a decimal point and at most two decimals if you need them, and nothing else: no currency sign and no comma. The limit was not changed.
 
 ### `already linked to another network, run /harness-collab:disconnect first`
 

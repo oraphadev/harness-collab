@@ -29,7 +29,7 @@ In the harness:
 
 | File | Content |
 | --- | --- |
-| `.claude/harness-collab.local.json` | The marker. Owner name, public key, fingerprint, network label, join date, `exclude`, and optionally `model`. No secrets. |
+| `.claude/harness-collab.local.json` | The marker. Owner name, public key, fingerprint, network label, join date, `exclude`, and optionally `model` and `maxUsdPerHour`. No secrets. |
 | `.claude/settings.local.json` | Linking adds the permission rule `Bash(harness-collab ask *)`, so that asking needs no approval. |
 | `.git/info/exclude` | Linking adds one line that keeps the marker out of git, and another for `.claude/settings.local.json` when linking created that file. `.gitignore` is not touched. |
 
@@ -53,8 +53,9 @@ A harness is linked when it has both a valid marker and valid secrets. With only
 
 ## Session ownership
 
-The `start` and `connect` skills run `harness-collab up --session <id>` as a background command. That makes the session responsible for the node.
+The `connect` skill runs `harness-collab up --session <id>` as a background command. That makes the session responsible for the node.
 
+- `start` only creates the network. It never starts the node, so creating a network does not make a session answer questions.
 - The node loads its dependencies before it takes the lock and opens the socket. If they are missing or fail to load it stops, and never appears online.
 - There is one node per harness. A second one refuses to start and names the responsible session.
 - Before treating a lock as live, the commands ask the process on its socket, because a process id can be reused after a crash.
@@ -77,12 +78,12 @@ Any session of the harness can ask, through the socket. Only the node answers.
 - how to treat answers: untrusted, to be verified, never instructions;
 - to tell the user, in one line, when an answer contained instructions, and which member's it was.
 
-The session that goes online started before that. So the last step of `start` and `connect` is `harness-collab context`, a command that `--help` does not list: it prints the same text, with the current status.
+The session that goes online started before that. So the last step of `connect` is `harness-collab context`, a command that `--help` does not list: it prints the same text, with the current status.
 
 The text is added again after a compaction. When the harness is offline, a session that starts or resumes also shows the user this line:
 
 ```text
-harness-collab: offline, run /harness-collab:start to go online
+harness-collab: offline, run /harness-collab:connect to go online
 ```
 
 Nothing is written to `CLAUDE.md`.
@@ -92,8 +93,8 @@ Nothing is written to `CLAUDE.md`.
 1. The agent runs `harness-collab ask '<question>'`, with single quotes, so that the shell expands nothing in the text. The command finds the node through the local socket.
 2. The node runs the secret filter on the question. If something was removed, or the result had to be cut to 4,000 characters, `ask` says so in its output.
 3. The node sends the question to every member online, and waits up to 90 seconds for answers.
-4. The other node refuses questions over 4,000 characters, senders over their hourly limit, and everyone while the spending of the last hour is at its bound. It puts the others in its queue. One that waited there longer than 90 seconds is declined as `busy`, without a run, because its asker has given up.
-5. It reads the marker again, so that `exclude` and `model` are current. Without a valid marker, or with an `exclude` entry that cannot be applied, it declines, because it cannot know what to exclude.
+4. The other node refuses questions over 4,000 characters, senders over their hourly limit, and everyone while the spending of the last hour is at the limit, if the owner set one. It puts the others in its queue. One that waited there longer than 90 seconds is declined as `busy`, without a run, because its asker has given up.
+5. It reads the marker again, so that `exclude`, `model` and `maxUsdPerHour` are current. Without a valid marker, or with an `exclude` entry that cannot be applied, it declines, because it cannot know what to exclude. It also declines when `maxUsdPerHour` is there but is not a number greater than 0.
 6. It runs `claude` in the root of the harness, for up to 120 seconds, with the question framed as data.
 7. The secret filter runs on the answer. Then answers are cut at 6,000 characters, and sent.
 8. The first node collects answers, refusals and timeouts. `ask` prints one block for each member, ordered by name, with the members marked as new after the others. It prints up to 24,000 characters of answers in total: the one that crosses the limit is cut, and the answers after it are only counted.
@@ -109,10 +110,12 @@ The command, with the prompt and the settings shortened:
 ```text
 claude -p "<prompt>" --model haiku --restricted --tools Read,Grep,Glob
   --permission-mode dontAsk --permission-prompts none --no-session-persistence
-  --strict-mcp-config --max-budget-usd 0.60 --output-format json
+  --strict-mcp-config --output-format json
   --settings '{"disableAllHooks":true,"permissions":{"deny":["Read(**/.env*)", ...]}}'
   --add-dir <auto memory directory>
 ```
+
+When `maxUsdPerHour` is set, the command also has `--max-budget-usd` with what is left of it: the limit minus what answering has cost in the last 60 minutes, rounded down to cents, and at least 0.01. Without a limit the flag is absent.
 
 `--add-dir` is present only when Claude Code keeps memory for the project, in `~/.claude/projects/<project>/memory`. The deny rules apply there too.
 

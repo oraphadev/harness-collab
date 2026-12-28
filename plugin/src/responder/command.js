@@ -5,7 +5,6 @@
 import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { RESPONDER_MAX_BUDGET_USD } from '../config.js'
 
 export const DEFAULT_DENY = [
   '.env*',
@@ -29,6 +28,16 @@ export class ExcludeError extends Error {
   constructor(entry) {
     super(`exclude entry ${entry} cannot be applied`)
     this.entry = entry
+  }
+}
+
+/** A `maxUsdPerHour` in the marker that is not a limit, so nobody knows how much its owner meant to allow. */
+export class LimitError extends Error {
+  name = 'LimitError'
+  code = 'LIMIT_INVALID'
+
+  constructor() {
+    super('maxUsdPerHour is not a number greater than 0')
   }
 }
 
@@ -67,10 +76,46 @@ export function buildResponderSettings({ exclude }) {
 }
 
 /**
- * @param {{ prompt: string, model: string, settings: object, addDirs: string[] }} options
+ * @param {{ maxUsdPerHour?: unknown }} marker
+ * @returns {number | null} null when there is no limit
+ * @throws {LimitError}
+ */
+export function spendLimit({ maxUsdPerHour }) {
+  if (maxUsdPerHour === undefined) return null
+  if (typeof maxUsdPerHour !== 'number' || !Number.isFinite(maxUsdPerHour) || maxUsdPerHour <= 0) throw new LimitError()
+  return maxUsdPerHour
+}
+
+/** @param {{ maxUsdPerHour?: unknown }} marker */
+export function hasInvalidLimit(marker) {
+  try {
+    spendLimit(marker)
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
+ * What one run may cost: the rest of the limit, in whole cents. Rounded down, so that it never goes past the limit,
+ * but at least one cent, because `claude` needs an amount.
+ * @param {{ maxUsdPerHour?: unknown }} marker
+ * @param {number} spentUsd what answering has cost in the last hour
+ * @returns {number | null} null when there is no limit
+ * @throws {LimitError}
+ */
+export function remainingBudget(marker, spentUsd) {
+  const limit = spendLimit(marker)
+  if (limit === null) return null
+  // The small addition keeps a fraction such as 57.999999 from losing a cent.
+  return Math.max(Math.floor((limit - spentUsd) * 100 + 1e-6) / 100, 0.01)
+}
+
+/**
+ * @param {{ prompt: string, model: string, settings: object, addDirs: string[], maxBudgetUsd: number | null }} options
  * @returns {string[]}
  */
-export function buildResponderArgs({ prompt, model, settings, addDirs }) {
+export function buildResponderArgs({ prompt, model, settings, addDirs, maxBudgetUsd }) {
   return [
     '-p',
     prompt,
@@ -85,8 +130,7 @@ export function buildResponderArgs({ prompt, model, settings, addDirs }) {
     'none',
     '--no-session-persistence',
     '--strict-mcp-config',
-    '--max-budget-usd',
-    RESPONDER_MAX_BUDGET_USD.toFixed(2),
+    ...(maxBudgetUsd === null ? [] : ['--max-budget-usd', maxBudgetUsd.toFixed(2)]),
     '--output-format',
     'json',
     '--settings',

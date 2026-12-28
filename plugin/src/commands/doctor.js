@@ -36,6 +36,7 @@ const INSTALL_CLAUDE = 'install Claude Code and make sure "claude" is on your PA
 const SETUP = 'harness-collab setup'
 const EXCLUDE_FIX =
   'edit "exclude" in .claude/harness-collab.local.json (entries are patterns relative to the harness, without parentheses, line breaks, "." or ".." segments, "//", "~" or a leading "/")'
+const LIMIT_FIX = 'harness-collab limit <usd-per-hour>, or harness-collab limit off'
 const UNREACHABLE = 'could not reach the discovery network; a restrictive firewall may block UDP'
 const CRASH_FIX = 'run harness-collab doctor again, and report this output if it persists'
 
@@ -278,7 +279,7 @@ async function checkSocket({ io, root }) {
 /** @param {Context} context */
 async function checkLink({ io, root, gitSilent }) {
   if (root === null) return fail('the working directory cannot be read', 'run doctor from your project directory')
-  const [{ linkState, readMarker }, { invalidExcludes }, { REPAIR_HINT }] = await Promise.all([
+  const [{ linkState, readMarker }, { hasInvalidLimit, invalidExcludes }, { REPAIR_HINT }] = await Promise.all([
     import('../state.js'),
     import('../responder/command.js'),
     import('../link.js'),
@@ -291,8 +292,10 @@ async function checkLink({ io, root, gitSilent }) {
       `${REPAIR_HINT} Then run /harness-collab:start or /harness-collab:connect.`,
     )
   }
-  const [invalid] = invalidExcludes((state === 'linked' && readMarker(root)?.exclude) || [])
+  const marker = state === 'linked' ? readMarker(root) : null
+  const [invalid] = invalidExcludes(marker?.exclude ?? [])
   if (invalid !== undefined) return fail(`exclude entry ${invalid} cannot be applied`, EXCLUDE_FIX)
+  if (marker && hasInvalidLimit(marker)) return fail('maxUsdPerHour is not a number greater than 0', LIMIT_FIX)
   return ok(`${state}${note}`)
 }
 

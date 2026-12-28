@@ -17,7 +17,8 @@ import { harnessesDir, harnessKey, harnessStateDir, markerPath, stateHome } from
  *   joinedAt: string,
  *   exclude: string[],
  *   model?: string,
- * }} Marker
+ *   maxUsdPerHour?: unknown,
+ * }} Marker `maxUsdPerHour` is as the user wrote it: `spendLimit` judges it
  */
 /**
  * The booleans record what linking did, so that leaving undoes that and nothing else. A missing one is unknown.

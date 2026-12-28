@@ -20,6 +20,12 @@ export function displayText(value, maxChars = LABEL_MAX_CHARS) {
 }
 
 /**
+ * With cents, and with whatever else the amount has: a small one must not read as zero.
+ * @param {number} usd
+ */
+export const displayUsd = (usd) => (Number(usd.toFixed(2)) === usd ? usd.toFixed(2) : String(usd))
+
+/**
  * @param {RegExp} shape
  * @returns {(value: unknown) => string | null} null unless the value has the shape and names a real point in time
  */

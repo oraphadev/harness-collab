@@ -2,7 +2,7 @@
 import { ASK_TIMEOUT_MS, QUESTION_MAX_CHARS } from '../config.js'
 import { newQuestionId } from '../protocol.js'
 import { redact } from '../redact.js'
-import { ExcludeError } from '../responder/command.js'
+import { ExcludeError, LimitError } from '../responder/command.js'
 import { readMarker } from '../state.js'
 
 /** @typedef {import('../mesh.js').PeerMesh} PeerMesh */
@@ -43,8 +43,9 @@ export function createAskHandler({ mesh, log }) {
 }
 
 /**
- * The mesh's `onAsk` handler. The marker is read for each question, so that an edit to `exclude` or `model` applies
- * to the next one. Without a valid marker nobody knows what to exclude, so the question is declined.
+ * The mesh's `onAsk` handler. The marker is read for each question, so that an edit to `exclude`, `model` or
+ * `maxUsdPerHour` applies to the next one. Without a valid marker nobody knows what to exclude, so the question is
+ * declined.
  * @param {{
  *   root: string,
  *   env: NodeJS.ProcessEnv,
@@ -65,17 +66,18 @@ export function createAnswerer({ root, env, responder, spawnFn, log }) {
       throw Object.assign(new Error('no valid marker'), { code: 'MARKER_UNREADABLE' })
     }
   }
-  return async (peer, question, id) => {
+  return async (peer, question, id, spentUsd) => {
     log({ event: 'question-in', peer: peer.label, id, question })
     try {
       const marker = currentMarker(id)
-      const options = { root, question, askerName: peer.name, marker, spawnFn, env }
+      const options = { root, question, askerName: peer.name, marker, spentUsd, spawnFn, env }
       const { body, meta, redactedKinds } = await responder(options)
       const { ms, usd, turns, redactions } = meta
       log({ event: 'answer-out', id, ms, usd, turns, redactions, redactedKinds })
       return { body, meta }
     } catch (error) {
       if (error instanceof ExcludeError) log({ event: 'exclude-invalid', id, entry: error.entry })
+      if (error instanceof LimitError) log({ event: 'limit-invalid', id })
       // The mesh logs the failure and declines, but knows nothing about this detail.
       const { detail } = /** @type {{ detail?: unknown }} */ (error ?? {})
       if (detail) log({ event: 'responder-failed', id, detail })

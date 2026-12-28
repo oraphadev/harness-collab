@@ -7,7 +7,7 @@ import {
   ANSWER_MAX_CHARS,
   ASK_TIMEOUT_MS,
   QUESTION_MAX_CHARS,
-  RESPONDER_MAX_BUDGET_USD,
+  RESPONDER_ESTIMATED_COST_USD,
 } from './config.js'
 import { fingerprint } from './identity.js'
 import { BusyError, JobQueue, RateLimiter, SpendLedger } from './limits.js'
@@ -16,8 +16,10 @@ import { BusyError, JobQueue, RateLimiter, SpendLedger } from './limits.js'
 /** @typedef {import('./mesh.js').PeerInfo} PeerInfo */
 /** @typedef {{ ms?: number | null, usd?: number | null, turns?: number | null, redactions?: number | null }} AnswerMeta */
 /**
- * An error with a `usd`, a number or null when it is not known, is a run that failed after it began to cost.
- * @typedef {(peer: PeerInfo, question: string, id: string) => Promise<{ body: string, meta?: object }>} AskHandler
+ * An error with a `usd`, a number or null when it is not known, is a run that failed after it began to cost. `spentUsd`
+ * is what answering has cost in the last hour.
+ * @typedef {(peer: PeerInfo, question: string, id: string, spentUsd: number) =>
+ *   Promise<{ body: string, meta?: object }>} AskHandler
  */
 
 /**
@@ -25,7 +27,8 @@ import { BusyError, JobQueue, RateLimiter, SpendLedger } from './limits.js'
  * @property {{ max: number, windowMs: number }} rateLimit per peer
  * @property {number} refusalsBeforeDrop questions over a limit, per peer, within the window of the rate limit
  * @property {{ concurrency: number, maxQueued: number }} queue
- * @property {{ maxUsd: number, windowMs: number }} spend for all peers together
+ * @property {{ maxUsd: () => number | null, windowMs: number }} spend for all peers together, whatever they are called:
+ *   identities are cheap. The limit is asked for each time, and null is none
  * @property {number} answerCacheMs
  * @property {() => number} now
  * @property {(key: string) => PeerInfo | null} findPeer null when it is not online
@@ -34,7 +37,7 @@ import { BusyError, JobQueue, RateLimiter, SpendLedger } from './limits.js'
  * @property {(entry: { event: string, [field: string]: unknown }) => void} record
  */
 
-/** The least time between two log entries about the spend bound. */
+/** The least time between two log entries about the spend limit. */
 const SPEND_LOG_INTERVAL_MS = 600_000
 const TRUNCATED = '\n[truncated]'
 const META_KEYS = /** @type {const} */ (['ms', 'usd', 'turns', 'redactions'])
@@ -114,11 +117,11 @@ class ReplyCache {
 }
 
 /**
- * @param {unknown} usd what a run reported. Anything but a cost counts as the most that a run can cost
+ * @param {unknown} usd what a run reported. Anything but a cost counts as an estimate
  * @returns {[usd: number, estimated: boolean]}
  */
 const costOf = (usd) =>
-  typeof usd === 'number' && Number.isFinite(usd) && usd >= 0 ? [usd, false] : [RESPONDER_MAX_BUDGET_USD, true]
+  typeof usd === 'number' && Number.isFinite(usd) && usd >= 0 ? [usd, false] : [RESPONDER_ESTIMATED_COST_USD, true]
 
 /** The answers of the last hour have cost as much as they may. */
 class SpendLimitError extends Error {
@@ -160,7 +163,7 @@ export class Answering {
 
   spend() {
     const estimated = this.#ledger.hasEstimates()
-    return { usdLastHour: this.#ledger.total(), limitUsd: this.#maxUsd, estimated }
+    return { usdLastHour: this.#ledger.total(), limitUsd: this.#maxUsd(), estimated }
   }
 
   /**
@@ -184,7 +187,7 @@ export class Answering {
     const allowed = this.#limiter.allow(key)
     if (question.length > QUESTION_MAX_CHARS) return this.#refuse(key, id, 'too_large')
     if (!allowed) return this.#refuse(key, id, 'rate_limited')
-    // Not a refusal: the bound is shared, so reaching it is not this peer's fault alone.
+    // Not a refusal: the limit is shared, so reaching it is not this peer's fault alone.
     if (this.#isSpent()) return this.#decline(key, id, 'rate_limited')
     this.#inFlight.add(job)
     const askedAt = this.#now()
@@ -215,14 +218,14 @@ export class Answering {
     if (!asker) return null
     // So did an asker that waited as long as anyone does.
     if (this.#now() - askedAt > ASK_TIMEOUT_MS) throw new BusyError()
-    // The answers before it in the queue may have reached the bound.
+    // The answers before it in the queue may have reached the limit.
     if (this.#isSpent()) throw new SpendLimitError()
     if (!this.#handler) throw Object.assign(new Error('no handler registered'), { code: 'NO_HANDLER' })
     let answer
     try {
-      answer = await this.#handler(asker, question, id)
+      answer = await this.#handler(asker, question, id, this.#ledger.total())
     } catch (error) {
-      // A failed run costs money too, or a question made to fail would get around the bound.
+      // A failed run costs money too, or a question made to fail would get around the limit.
       const { usd } = /** @type {{ usd?: unknown }} */ (error ?? {})
       if (usd !== undefined) this.#ledger.add(...costOf(usd))
       throw error
@@ -233,10 +236,10 @@ export class Answering {
     return { t: 'answer', id, body: truncateAnswer(body), meta: pickMeta(meta) }
   }
 
-  /** Whether the bound on what answering may cost is reached. */
+  /** Whether there is a limit on what answering may cost, and it is reached. */
   #isSpent() {
     const { usdLastHour, limitUsd } = this.spend()
-    if (usdLastHour < limitUsd) return false
+    if (limitUsd === null || usdLastHour < limitUsd) return false
     if (this.#spendLogs.allow('')) this.#peers.record({ event: 'spend-limit', usdLastHour, limitUsd })
     return true
   }

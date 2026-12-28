@@ -7,6 +7,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { main } from '../plugin/src/cli.js'
 import * as config from '../plugin/src/config.js'
+import { OFFLINE_NOTICE } from '../plugin/src/context.js'
 import { BROKEN_LINK, REPAIR_HINT } from '../plugin/src/link.js'
 import { memberLabel } from '../plugin/src/members.js'
 import { MIN_NODE_LABEL, NODE_REQUIREMENT } from '../plugin/src/node-version.js'
@@ -57,7 +58,11 @@ const FOREIGN_FLAGS = new Set([
   '--profile',
   '--ignore-scripts',
   '--separate-git-dir',
-  ...buildResponderArgs({ prompt: '', model: '', settings: {}, addDirs: [''] }).filter((arg) => arg.startsWith('--')),
+  // An option of a skill, not of a command.
+  '--max-usd-per-hour',
+  ...buildResponderArgs({ prompt: '', model: '', settings: {}, addDirs: [''], maxBudgetUsd: 1 }).filter((arg) =>
+    arg.startsWith('--'),
+  ),
 ])
 
 /** Commands that `--help` does not list, but that exist and are documented as such. */
@@ -352,7 +357,7 @@ test('the limits quoted in the docs are the ones in config.js', () => {
   assert.ok(table.length >= 10, `only ${table.length} constants in the table`)
   const names = table.map(([, name]) => name)
   for (const name of Object.keys(config).filter((key) =>
-    /^(?:RESPONDER_MAX|RATE_LIMIT|NEW_MEMBER|MEMBER|MEMBERS|ASK_OUTPUT)_/.test(key),
+    /^(?:RESPONDER_MAX|RESPONDER_ESTIMATED|RATE_LIMIT|NEW_MEMBER|MEMBER|MEMBERS|ASK_OUTPUT)_/.test(key),
   )) {
     assert.ok(names.includes(name), `${name} is not in the table`)
   }
@@ -364,10 +369,7 @@ test('the limits quoted in the docs are the ones in config.js', () => {
   /** @type {[RegExp, number][]} */
   const quoted = [
     [/([\d,]+) questions per peer per hour/g, config.RATE_LIMIT_PER_PEER_PER_HOUR],
-    [/([\d.]+) USD per answer/g, config.RESPONDER_MAX_BUDGET_USD],
-    [/([\d.]+) USD per hour/g, config.RESPONDER_MAX_USD_PER_HOUR],
-    // One run may start just below the bound.
-    [/([\d.]+) USD in any hour/g, config.RESPONDER_MAX_USD_PER_HOUR + config.RESPONDER_MAX_BUDGET_USD],
+    [/counts as ([\d.]+) USD/g, config.RESPONDER_ESTIMATED_COST_USD],
     [/([\d,]+) seconds for answers/g, config.ASK_TIMEOUT_MS / 1000],
     [/about ([\d,]+) seconds at most/g, (config.ASK_TIMEOUT_MS + config.ASK_MARGIN_MS) / 1000],
     [/within ([\d,]+) s ---/g, config.ASK_TIMEOUT_MS / 1000],
@@ -437,6 +439,36 @@ test('troubleshooting quotes the warning of status and the fixes of the doctor',
   const rule = quotedIn('doctor', /const fix = `(add [^`]+)`/).replace(/\$\{ASK_RULE\}/, ASK_RULE)
   for (const quote of [detail, quotedIn('doctor', /const EXCLUDE_FIX =\s+'([^']+)'/), rule, estimated]) {
     assert.ok(text.includes(`\`${quote}\``), quote)
+  }
+})
+
+test('the docs quote the offline notice, and what is said about a limit that cannot be used', () => {
+  const text = read('docs/troubleshooting.md')
+  assert.ok(text.includes(`\`${OFFLINE_NOTICE}\``))
+  assert.ok(read('docs/architecture.md').includes(`\n${OFFLINE_NOTICE}\n`))
+  const warning = quotedIn('status', /'(maxUsdPerHour is [^']+)'/)
+  assert.ok(text.includes(`\n### \`${warning}\`\n`), warning)
+  const detail = quotedIn('doctor', /fail\('(maxUsdPerHour is [^']+)'/)
+  assert.ok(text.includes(`\n- \`${detail}\`: `), detail)
+  assert.ok(text.includes(`\`${quotedIn('doctor', /const LIMIT_FIX = '([^']+)'/)}\``))
+  assert.ok(
+    text.includes(
+      `\n### \`${quotedIn('limit', /`(the limit must be [^,]+),/)
+        .replace(/\$\{MIN_USD_PER_HOUR\}/, '0.01')
+        .replace(/\$\{MAX_USD_PER_HOUR\}/, '10000')}\`\n`,
+    ),
+  )
+})
+
+test('the README says that nothing limits spending by default, and every way to set a limit', () => {
+  const [, cost] = /^## Cost\n([\s\S]*?)^## /m.exec(read('README.md')) ?? []
+  for (const text of [
+    'no spending limit unless you set one',
+    '/harness-collab:connect --max-usd-per-hour',
+    'harness-collab limit',
+    '`maxUsdPerHour`',
+  ]) {
+    assert.ok(cost?.includes(text), text)
   }
 })
 

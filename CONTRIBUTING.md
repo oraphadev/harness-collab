@@ -37,7 +37,7 @@ git init "$HC_TRY/bob"
 echo 'Invoice numbers never restart, not even in January.' > "$HC_TRY/bob/NOTES.md"
 ```
 
-Open a session as Alice, and run `/harness-collab:start` in it. It shows an invite code:
+Open a session as Alice, and run `/harness-collab:start` in it. It shows an invite code. Then run `/harness-collab:connect` there, with no code, to go online:
 
 ```bash
 cd "$HC_TRY/alice"
@@ -53,7 +53,7 @@ HARNESS_COLLAB_HOME="$HC_TRY/bob-home" claude --plugin-dir "$HC_PLUGIN"
 
 They usually find each other within 45 seconds, over the real discovery network. `/harness-collab:status` then lists the other one as online and as a new member. Ask Alice's agent: "Ask the network what the rule for invoice numbers is".
 
-**Every question starts a real `claude` on your own account,** because here you are also the member who answers. The sessions use it too.
+**Every question starts a real `claude` on your own account,** because here you are also the member who answers. The sessions use it too. There is no spending limit unless you set one with `harness-collab limit <amount>`.
 
 To test without any of that, skip the sessions and run the commands yourself, with the same `HARNESS_COLLAB_HOME` in front of each one, and in the directory of the harness it is for:
 
@@ -61,7 +61,7 @@ To test without any of that, skip the sessions and run the commands yourself, wi
 | --- | --- | --- |
 | Link | `harness-collab init --owner Alice`, then `harness-collab invite` | `harness-collab join <code> --owner Bob` |
 | Go online, in a terminal that stays open | `harness-collab up --session a` | `harness-collab up --session b` |
-| Look for the other | `harness-collab status --wait-peers 60000` | `harness-collab status --wait-peers 60000` |
+| Look for the other | `harness-collab status --wait-online 15000 --wait-peers 60000` | The same |
 | Clean up | `harness-collab leave` | `harness-collab leave` |
 
 Outside a session, write `"$HC_PLUGIN/bin/harness-collab"` for `harness-collab`. None of these steps starts `claude`. `harness-collab ask` does, on the side that answers. To see how a failure to answer looks, start Bob's node with a `PATH` that has no `claude`: Alice then gets `Declined by Bob's harness`, with the reason `responder_error`.

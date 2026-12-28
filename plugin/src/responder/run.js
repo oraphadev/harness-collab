@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process'
 import { RESPONDER_MODEL, RESPONDER_TIMEOUT_MS } from '../config.js'
 import { redact } from '../redact.js'
-import { autoMemoryDir, buildResponderArgs, buildResponderSettings } from './command.js'
+import { autoMemoryDir, buildResponderArgs, buildResponderSettings, remainingBudget } from './command.js'
 import { buildResponderPrompt } from './prompt.js'
 
 const MAX_STDOUT_BYTES = 1024 * 1024
@@ -34,20 +34,23 @@ export class ResponderError extends Error {
  *   question: string,
  *   askerName: string,
  *   marker: import('../state.js').Marker,
+ *   spentUsd?: number,
  *   spawnFn?: typeof spawn,
  *   timeoutMs?: number,
  *   addDirs?: string[],
  *   env?: NodeJS.ProcessEnv,
- * }} options `addDirs` defaults to the auto memory directory of `root`, when there is one
+ * }} options `spentUsd` is what answering has cost in the last hour, for the limit in the marker. `addDirs` defaults to
+ *   the auto memory directory of `root`, when there is one
  * @returns {Promise<{ body: string, meta: ResponderMeta, redactedKinds: string[], denials?: string[] }>} `denials` names
  *   the tool of each denied call, never its input. It is for this machine, so it is not part of `meta`.
- * @throws {ResponderError | import('./command.js').ExcludeError}
+ * @throws {ResponderError | import('./command.js').ExcludeError | import('./command.js').LimitError}
  */
 export async function runResponder({
   root,
   question,
   askerName,
   marker,
+  spentUsd = 0,
   spawnFn = spawn,
   timeoutMs = RESPONDER_TIMEOUT_MS,
   addDirs,
@@ -59,6 +62,7 @@ export async function runResponder({
     model: marker.model ?? RESPONDER_MODEL,
     settings: buildResponderSettings(marker),
     addDirs: addDirs ?? (memory ? [memory] : []),
+    maxBudgetUsd: remainingBudget(marker, spentUsd),
   })
   const started = Date.now()
   const stdout = await runClaude(spawnFn, args, { cwd: root, env, timeoutMs })

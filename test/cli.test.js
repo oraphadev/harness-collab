@@ -17,7 +17,20 @@ test('--version prints the manifest version', () => {
 
 test('--help lists every command with a summary', () => {
   const out = run('--help')
-  for (const c of ['init', 'join', 'leave', 'up', 'ask', 'status', 'invite', 'whoami', 'doctor', 'probe', 'setup'])
+  for (const c of [
+    'init',
+    'join',
+    'leave',
+    'up',
+    'ask',
+    'status',
+    'invite',
+    'limit',
+    'whoami',
+    'doctor',
+    'probe',
+    'setup',
+  ])
     assert.match(out, new RegExp(`^\\s+${c}\\s+\\S`, 'm'))
   assert.doesNotMatch(out, /^\s+(?:hook|context)\s/m)
   assert.doesNotMatch(out, /project/)

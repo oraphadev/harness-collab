@@ -15,7 +15,6 @@ import {
   REFUSALS_BEFORE_DROP,
   RESPONDER_CONCURRENCY,
   RESPONDER_MAX_QUEUED,
-  RESPONDER_MAX_USD_PER_HOUR,
   TOUCH_INTERVAL_MS,
 } from './config.js'
 import { fingerprint } from './identity.js'
@@ -94,7 +93,8 @@ export class PeerMesh extends EventEmitter {
    * @param {number} [options.refusalsBeforeDrop] questions over a limit, per peer, within the window of the rate limit
    * @param {{ max: number, windowMs: number }} [options.flood] messages per connection
    * @param {number} [options.maxPendingHandshakes]
-   * @param {number} [options.maxUsdPerHour] what answering may cost, for all peers together
+   * @param {() => number | null} [options.maxUsdPerHour] what answering may cost, for all peers together. Asked for
+   *   each time, and null, the default, is no limit
    * @param {number} [options.touchIntervalMs]
    * @param {number} [options.answerCacheMs]
    * @param {() => number} [options.now] epoch milliseconds, for every limit above except the handshake timeout
@@ -111,7 +111,7 @@ export class PeerMesh extends EventEmitter {
     refusalsBeforeDrop = REFUSALS_BEFORE_DROP,
     flood = { max: FLOOD_MAX_MESSAGES, windowMs: FLOOD_WINDOW_MS },
     maxPendingHandshakes = MAX_PENDING_HANDSHAKES,
-    maxUsdPerHour = RESPONDER_MAX_USD_PER_HOUR,
+    maxUsdPerHour = () => null,
     touchIntervalMs = TOUCH_INTERVAL_MS,
     answerCacheMs = ANSWER_CACHE_MS,
     now = Date.now,
@@ -185,7 +185,7 @@ export class PeerMesh extends EventEmitter {
     return [...this.#peers.values()].map((peer) => this.#info(peer))
   }
 
-  /** What answering has cost in the last hour, and what it may cost. */
+  /** What answering has cost in the last hour, and what it may cost, or null when there is no limit. */
   spend() {
     return this.#answering.spend()
   }

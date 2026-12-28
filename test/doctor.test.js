@@ -285,6 +285,22 @@ describe('doctor', () => {
     })
   })
 
+  test('a limit that is not a number greater than 0 fails the link check', async () => {
+    const alice = linked()
+    const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
+    writeMarker(alice.root, { ...marker, maxUsdPerHour: '5' })
+    const { status, checks } = await report(alice)
+    assert.equal(status, 1)
+    assert.deepEqual(checks.link, {
+      name: 'link',
+      status: 'fail',
+      detail: 'maxUsdPerHour is not a number greater than 0',
+      fix: 'harness-collab limit <usd-per-hour>, or harness-collab limit off',
+    })
+    writeMarker(alice.root, { ...marker, maxUsdPerHour: 5 })
+    assert.equal((await report(alice)).checks.link.status, 'ok')
+  })
+
   test('an unlinked harness is ok', async () => {
     const alice = sandbox.harness('Alice', { linked: false })
     const { status, checks } = await report(alice)

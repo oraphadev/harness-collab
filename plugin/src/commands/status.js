@@ -8,7 +8,7 @@ export const usage = 'usage: harness-collab status [--json] [--wait-online <ms>]
 export const parameters = [
   ['--json', 'Print one JSON object'],
   ['--wait-online <ms>', 'Wait up to this long for the node to be online'],
-  ['--wait-peers <ms>', 'Then wait up to this long for a member to be online'],
+  ['--wait-peers <ms>', 'Then, if the node is online, wait up to this long for a member to be online'],
 ]
 const POLL_INTERVAL_MS = 250
 const IPC_TIMEOUT_MS = 2000
@@ -17,7 +17,7 @@ const SESSION_ID_MAX_CHARS = 200
 
 /** @typedef {import('../mesh.js').PeerInfo} PeerInfo */
 /** @typedef {import('../members.js').Member} Member */
-/** @typedef {{ usdLastHour: number, limitUsd: number, estimated: boolean }} Spend */
+/** @typedef {{ usdLastHour: number, limitUsd: number | null, estimated: boolean }} Spend `limitUsd` is null without a limit */
 /** @typedef {{ node: NodeStatus, peers: PeerInfo[], spend: Spend | null }} NodeReport */
 /**
  * @typedef {{
@@ -55,7 +55,7 @@ const isAmount = (/** @type {unknown} */ value) => typeof value === 'number' && 
  */
 function toSpend(value) {
   const { usdLastHour, limitUsd, estimated } = value ?? {}
-  if (!isAmount(usdLastHour) || !isAmount(limitUsd)) return null
+  if (!isAmount(usdLastHour) || !(limitUsd === null || isAmount(limitUsd))) return null
   return { usdLastHour, limitUsd, estimated: estimated === true }
 }
 
@@ -134,9 +134,19 @@ async function poll(current, query, isMet, ms) {
 
 const ESTIMATED = ' (includes estimates for runs that reported no cost)'
 
-/** @param {Spend} spend */
-const spendLine = ({ usdLastHour, limitUsd, estimated }) =>
-  `  spend:   ${usdLastHour.toFixed(2)} of ${limitUsd.toFixed(2)} USD in the last hour${estimated ? ESTIMATED : ''}`
+/**
+ * @param {Spend} spend
+ * @param {(usd: number) => string} displayUsd
+ * @param {boolean} invalidLimit whether the limit in the marker cannot be used, which the node reports as none
+ */
+function spendLine({ usdLastHour, limitUsd, estimated }, displayUsd, invalidLimit) {
+  const spent = usdLastHour.toFixed(2)
+  const line =
+    limitUsd === null
+      ? `${spent} USD in the last hour (${invalidLimit ? 'invalid' : 'no'} limit)`
+      : `${spent} of ${displayUsd(limitUsd)} USD in the last hour`
+  return `  spend:   ${line}${estimated ? ESTIMATED : ''}`
+}
 
 /**
  * @param {string} title
@@ -191,7 +201,8 @@ export async function run(args, io) {
   const query = () => queryNode(socketPath(key, env))
   let current = await query()
   current = await poll(current, query, ({ node }) => node.online, options.waitOnlineMs)
-  current = await poll(current, query, ({ peers }) => peers.length > 0, options.waitPeersMs)
+  // A node that did not start will have no peers either.
+  if (current.node.online) current = await poll(current, query, ({ peers }) => peers.length > 0, options.waitPeersMs)
 
   const registry = new Members(membersPath(key, env))
   /** @type {Member[]} */
@@ -206,10 +217,17 @@ export async function run(args, io) {
   }
 
   const { node, peers, spend } = current
-  const { invalidExcludes } = await import('../responder/command.js')
+  const [{ hasInvalidLimit, invalidExcludes }, { displayUsd }] = await Promise.all([
+    import('../responder/command.js'),
+    import('../display.js'),
+  ])
   const warnings = invalidExcludes(marker.exclude).map(
     (entry) => `exclude entry ${entry} cannot be applied; questions are being declined`,
   )
+  const invalidLimit = hasInvalidLimit(marker)
+  if (invalidLimit) {
+    warnings.push('maxUsdPerHour is not a number greater than 0; questions are being declined')
+  }
   /** @type {Status} */
   const status = {
     linked: true,
@@ -234,7 +252,7 @@ export async function run(args, io) {
     `  network: ${status.network}`,
     `  node:    ${node.online ? online : 'offline'}`,
     ...warnings.map((warning) => `  warning: ${warning}`),
-    ...(spend ? [spendLine(spend)] : []),
+    ...(spend ? [spendLine(spend, displayUsd, invalidLimit)] : []),
     ...section(
       'peers online',
       peers.map((peer) => peer.label + since(peer.newSince)),

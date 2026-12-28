@@ -8,16 +8,16 @@ This plugin links those setups, peer to peer. When your agent starts a task, it 
 /plugin install harness-collab --marketplace oraphadev/harness-collab
 ```
 
-- `/harness-collab:start` creates a network, or puts you back online.
-- `/harness-collab:connect <invite-code>` joins a teammate's network.
+- `/harness-collab:start` creates a network and shows its invite code. It does not go online.
+- `/harness-collab:connect [invite-code]` goes online. With an invite code, it joins that network first.
 - `/harness-collab:status` shows who is online.
 - `/harness-collab:disconnect` leaves the network and undoes what linking changed.
 
 **Before you link:**
 
 - Anyone with the invite code can ask your harness questions, and a read-only agent answers them from your files. Read the [security notes](https://github.com/oraphadev/harness-collab/blob/main/docs/security.md) first.
-- Both sides use Claude, each on their own account: the one who asks reads the answers, and each member online runs their own.
-- 0.1.0 is an early release: connections between machines on different networks have not been verified yet.
+- Both sides use Claude, each on their own account: the one who asks reads the answers, and each member online runs their own. There is no spending limit unless you set one, with `/harness-collab:connect --max-usd-per-hour <amount>` or `harness-collab limit <amount>`.
+- 0.2.0 is an early release: connections between machines on different networks have not been verified yet.
 
 It needs macOS or Linux, Node.js 22.14 or later with npm, git, and Claude Code 2.1.358 or later. If its one runtime dependency is missing, `harness-collab setup` installs it.
 

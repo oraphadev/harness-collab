@@ -3,13 +3,13 @@
  * that session, so it is silent on stdout and always leaves nothing behind.
  */
 import { spawn } from 'node:child_process'
-import { RESPONDER_MAX_USD_PER_HOUR } from '../config.js'
 import { deriveKeys, parseInvite } from '../invite.js'
 import { BROKEN_LINK, NOT_LINKED } from '../link.js'
 import { appendLog } from '../log.js'
 import { Members } from '../members.js'
 import { PeerMesh } from '../mesh.js'
 import { harnessKey, socketPath } from '../paths.js'
+import { spendLimit } from '../responder/command.js'
 import { runResponder } from '../responder/run.js'
 import { linkState, membersPath, readMarker, readSecrets } from '../state.js'
 import { loadTransport } from '../transport/index.js'
@@ -68,6 +68,19 @@ function loadLink(root, key, env) {
   const secrets = readSecrets(key, env)
   if (!marker || !secrets) throw new Error(NOT_LINKED)
   return { marker, seed: Buffer.from(secrets.seed, 'hex'), ...deriveKeys(parseInvite(secrets.invite)) }
+}
+
+/**
+ * The limit as it is on disk now, so that a change applies to the next question.
+ * @param {string} root
+ * @returns {number | null} null when there is none, and when it cannot be told: the answerer then declines
+ */
+function currentLimit(root) {
+  try {
+    return spendLimit(readMarker(root) ?? {})
+  } catch {
+    return null
+  }
 }
 
 /** Spawns processes and can end the ones still running: the responder's would outlive the node. */
@@ -167,7 +180,7 @@ function createNode({ root, sessionId, transportName = 'hyperswarm', io, ancesto
         network,
         owner: marker.owner.name,
         peers: mesh?.peers() ?? [],
-        spend: mesh?.spend() ?? { usdLastHour: 0, limitUsd: RESPONDER_MAX_USD_PER_HOUR, estimated: false },
+        spend: mesh?.spend() ?? { usdLastHour: 0, limitUsd: currentLimit(root), estimated: false },
       }),
       stop(request) {
         // After the response.
@@ -193,6 +206,7 @@ function createNode({ root, sessionId, transportName = 'hyperswarm', io, ancesto
       authKey,
       ownerName: marker.owner.name,
       members,
+      maxUsdPerHour: () => currentLimit(root),
       log: (entry) => log(entry.event === 'question-declined' ? { ...entry, event: 'decline-out' } : entry),
     })
     mesh.on('peer-join', (peer, { isNew }) => log({ event: 'peer-join', peer: peer.label, isNew }))

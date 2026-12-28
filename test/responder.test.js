@@ -11,7 +11,10 @@ import {
   buildResponderSettings,
   DEFAULT_DENY,
   ExcludeError,
+  hasInvalidLimit,
   invalidExcludes,
+  LimitError,
+  remainingBudget,
 } from '../plugin/src/responder/command.js'
 import { buildResponderPrompt } from '../plugin/src/responder/prompt.js'
 import { ResponderError, runResponder } from '../plugin/src/responder/run.js'
@@ -100,7 +103,13 @@ const ask = (/** @type {any} */ spawnFn, extra = {}) =>
 
 test('args contain the read-only flag set, in order, and never Bash, Edit or Write', () => {
   const settings = buildResponderSettings({ exclude: [] })
-  const args = buildResponderArgs({ prompt: 'P', model: 'haiku', settings, addDirs: ['/one', '/two'] })
+  const args = buildResponderArgs({
+    prompt: 'P',
+    model: 'haiku',
+    settings,
+    addDirs: ['/one', '/two'],
+    maxBudgetUsd: null,
+  })
   assert.deepEqual(args, [
     '-p',
     'P',
@@ -115,8 +124,6 @@ test('args contain the read-only flag set, in order, and never Bash, Edit or Wri
     'none',
     '--no-session-persistence',
     '--strict-mcp-config',
-    '--max-budget-usd',
-    '0.60',
     '--output-format',
     'json',
     '--settings',
@@ -127,6 +134,39 @@ test('args contain the read-only flag set, in order, and never Bash, Edit or Wri
     '/two',
   ])
   assert.doesNotMatch(args[args.indexOf('--tools') + 1], /Bash|Edit|Write/)
+})
+
+const budgetOf = (/** @type {string[]} */ args) =>
+  args.includes('--max-budget-usd') ? args[args.indexOf('--max-budget-usd') + 1] : null
+
+test('a run has no budget by default, and what is left of the limit when there is one', async () => {
+  for (const [maxUsdPerHour, spentUsd, budget] of /** @type {const} */ ([
+    [undefined, 500, null],
+    [5, undefined, '5.00'],
+    [5, 4.42, '0.58'],
+    [0.3, 0.1, '0.20'],
+    // Never more than what is left.
+    [1, 0.335, '0.66'],
+    [5, 4.999, '0.01'],
+    [5, 7, '0.01'],
+    [0.001, 0, '0.01'],
+  ])) {
+    const fake = fakeSpawn(exits(JSON.stringify(result())))
+    await ask(fake.spawnFn, { marker: { ...marker, maxUsdPerHour }, spentUsd })
+    assert.equal(budgetOf(fake.calls[0].args), budget, `${maxUsdPerHour} ${spentUsd}`)
+  }
+})
+
+test('a limit that is not a number greater than 0 is an error, and nothing runs', async () => {
+  for (const maxUsdPerHour of [0, -1, '5', null, true, [], {}, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(hasInvalidLimit({ maxUsdPerHour }), true)
+    assert.throws(() => remainingBudget({ maxUsdPerHour }, 0), LimitError)
+    const fake = fakeSpawn(exits(JSON.stringify(result())))
+    await assert.rejects(ask(fake.spawnFn, { marker: { ...marker, maxUsdPerHour } }), { code: 'LIMIT_INVALID' })
+    assert.equal(fake.calls.length, 0)
+  }
+  assert.equal(hasInvalidLimit({}), false)
+  assert.equal(hasInvalidLimit({ maxUsdPerHour: 0.5 }), false)
 })
 
 test('settings deny defaults plus marker excludes and disable hooks', () => {

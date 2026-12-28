@@ -64,4 +64,4 @@ same network. Record the outcome of each check:
    to.
 2. While Bob's machine answers, Bob's session shows nothing and asks him to approve nothing.
 3. Bob closes his session and opens a new one. It shows the one-line offline notice, and the harness does not go online
-   until he runs `/harness-collab:start`.
+   until he runs `/harness-collab:connect`.

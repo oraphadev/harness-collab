@@ -19,9 +19,8 @@ import {
   RATE_LIMIT_PER_PEER_PER_HOUR,
   REFUSALS_BEFORE_DROP,
   RESPONDER_CONCURRENCY,
-  RESPONDER_MAX_BUDGET_USD,
+  RESPONDER_ESTIMATED_COST_USD,
   RESPONDER_MAX_QUEUED,
-  RESPONDER_MAX_USD_PER_HOUR,
   TOUCH_INTERVAL_MS,
 } from '../plugin/src/config.js'
 import { makeProof } from '../plugin/src/handshake.js'
@@ -123,7 +122,7 @@ test('the limits have the agreed values', () => {
     [20, 100, 10_000, 60_000, 16],
   )
   assert.deepEqual([ANSWER_CACHE_MS, ANSWER_CACHE_MAX_PER_PEER], [120_000, 64])
-  assert.equal(RESPONDER_MAX_USD_PER_HOUR, 3)
+  assert.equal(RESPONDER_ESTIMATED_COST_USD, 0.6)
 })
 
 test('a chunk of 5,000 questions causes a bounded number of writes and log entries, then the end', async () => {
@@ -416,8 +415,47 @@ test('a failed handler is logged by code, or by name, never by message', async (
 const HOUR_MS = 3_600_000
 const spendLogs = (/** @type {any[]} */ logs) => logs.filter(({ event }) => event === 'spend-limit')
 
-test('the hourly spend bound holds across identities, declines without dropping anyone, and lifts with time', async () => {
-  const { mesh, logs, clock, connect } = await setup()
+test('without a limit no spending declines a question, and it is still counted', async () => {
+  const { mesh, logs, connect } = await setup()
+  /** @type {number[]} */
+  const spent = []
+  mesh.onAsk(async (_peer, _question, _id, spentUsd) => {
+    spent.push(spentUsd)
+    return { body: 'ok', meta: { usd: 500 } }
+  })
+  const bob = connect().join('Bob')
+  for (let n = 0; n < 3; n++) {
+    bob.deliver(ask(n))
+    await sleep(0)
+  }
+  assert.deepEqual(
+    bob.replies().map(({ t }) => t),
+    ['answer', 'answer', 'answer'],
+  )
+  assert.deepEqual(spent, [0, 500, 1000])
+  assert.deepEqual(mesh.spend(), { usdLastHour: 1500, limitUsd: null, estimated: false })
+  assert.deepEqual(spendLogs(logs), [])
+})
+
+test('a change of the limit applies to the next question', async () => {
+  /** @type {number | null} */
+  let limit = null
+  const { mesh, connect } = await setup({ maxUsdPerHour: () => limit })
+  mesh.onAsk(async () => ({ body: 'ok', meta: { usd: 1 } }))
+  const bob = connect().join('Bob')
+  for (const [n, next] of [null, 1, 1.5, null].entries()) {
+    limit = next
+    bob.deliver(ask(n))
+    await sleep(0)
+  }
+  assert.deepEqual(
+    bob.replies().map(({ t }) => t),
+    ['answer', 'decline', 'answer', 'answer'],
+  )
+})
+
+test('the hourly spend limit holds across identities, declines without dropping anyone, and lifts with time', async () => {
+  const { mesh, logs, clock, connect } = await setup({ maxUsdPerHour: () => 3 })
   let runs = 0
   mesh.onAsk(async () => {
     runs++
@@ -460,11 +498,11 @@ test('the hourly spend bound holds across identities, declines without dropping 
   assert.equal(carol.replies().at(-1).t, 'answer')
 })
 
-test('declines for the spend bound do not count as refusals of the peer', async () => {
+test('declines for the spend limit do not count as refusals of the peer', async () => {
   const { mesh, connect } = await setup({
     rateLimit: { max: 5, windowMs: HOUR_MS },
     refusalsBeforeDrop: 1,
-    maxUsdPerHour: 0.1,
+    maxUsdPerHour: () => 0.1,
   })
   mesh.onAsk(async () => ({ body: 'ok', meta: { usd: 0.1 } }))
   const bob = connect().join('Bob')
@@ -480,8 +518,8 @@ test('declines for the spend bound do not count as refusals of the peer', async 
   assert.equal(bob.ended, true)
 })
 
-test('questions already waiting are declined when the answers before them reach the bound', async () => {
-  const { mesh, connect } = await setup({ maxUsdPerHour: 0.5 })
+test('questions already waiting are declined when the answers before them reach the limit', async () => {
+  const { mesh, connect } = await setup({ maxUsdPerHour: () => 0.5 })
   let runs = 0
   mesh.onAsk(async () => {
     runs++
@@ -497,16 +535,16 @@ test('questions already waiting are declined when the answers before them reach 
   )
 })
 
-test('an answer with no usable cost counts as the most it can cost, and so does a run that failed', async () => {
+test('an answer with no usable cost counts as an estimate, and so does a run that failed', async () => {
   const { mesh, connect } = await setup()
   const bob = connect().join('Bob')
   /** @type {[() => Promise<any>, number][]} */
   const cases = [
-    [async () => ({ body: 'ok' }), RESPONDER_MAX_BUDGET_USD],
-    [async () => ({ body: 'ok', meta: { usd: null } }), RESPONDER_MAX_BUDGET_USD],
-    [async () => ({ body: 'ok', meta: { usd: -5 } }), RESPONDER_MAX_BUDGET_USD],
+    [async () => ({ body: 'ok' }), RESPONDER_ESTIMATED_COST_USD],
+    [async () => ({ body: 'ok', meta: { usd: null } }), RESPONDER_ESTIMATED_COST_USD],
+    [async () => ({ body: 'ok', meta: { usd: -5 } }), RESPONDER_ESTIMATED_COST_USD],
     [() => Promise.reject(Object.assign(new Error('failed'), { usd: 0.25 })), 0.25],
-    [() => Promise.reject(Object.assign(new Error('failed'), { usd: null })), RESPONDER_MAX_BUDGET_USD],
+    [() => Promise.reject(Object.assign(new Error('failed'), { usd: null })), RESPONDER_ESTIMATED_COST_USD],
     // Nothing ran.
     [() => Promise.reject(new Error('failed')), 0],
   ]
@@ -537,7 +575,7 @@ test('the spend says it is estimated while a run that reported no cost is within
     assert.equal(mesh.spend().estimated, estimated, `case ${n}`)
   }
   clock.now += HOUR_MS
-  assert.deepEqual(mesh.spend(), { usdLastHour: 0, limitUsd: 3, estimated: false })
+  assert.deepEqual(mesh.spend(), { usdLastHour: 0, limitUsd: null, estimated: false })
 })
 
 test('a question that waited longer than its asker does is declined as busy, and never runs', async () => {

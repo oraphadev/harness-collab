@@ -580,7 +580,7 @@ test('status prints the documented report, online and offline', async () => {
   network: ${network}
 `
   const online = `  node:    online (pid ${node.pid}, session s1, since ${node.startedAt})\n`
-  const spend = '  spend:   0.00 of 3.00 USD in the last hour\n'
+  const spend = '  spend:   0.00 USD in the last hour (no limit)\n'
   const alone = await alice.run(['status'])
   assert.equal(alone.stdout, `${head}${online}${spend}  peers online (0): none\n  known members (0): none\n`)
 
@@ -610,7 +610,14 @@ test('status shows what was spent, and nothing in its place when the node sends 
   /** @type {unknown} */
   let spend
   await fakeNode(() => ({ ok: true, pid: 1, sessionId: 's1', startedAt: new Date().toISOString(), peers: [], spend }))
-  for (spend of [undefined, null, 'x', { usdLastHour: '1\n', limitUsd: 3 }, { usdLastHour: -1, limitUsd: 3 }]) {
+  for (spend of [
+    undefined,
+    null,
+    'x',
+    { usdLastHour: '1\n', limitUsd: 3 },
+    { usdLastHour: -1, limitUsd: 3 },
+    { usdLastHour: 1 },
+  ]) {
     assert.equal((await statusJson()).spend, null)
     assert.ok(!(await alice.run(['status'])).stdout.includes('spend:'))
   }
@@ -628,6 +635,31 @@ test('status shows what was spent, and nothing in its place when the node sends 
   spend = { usdLastHour: 3, limitUsd: 3, estimated: true }
   assert.equal((await statusJson()).spend.estimated, true)
   assert.ok((await alice.run(['status'])).stdout.includes(`  spend:   3.00 of 3.00 USD ${note}\n`))
+
+  // A limit written by hand may be less than a cent.
+  for (const [limitUsd, shown] of /** @type {const} */ ([
+    [0.001, '0.001'],
+    [0.125, '0.125'],
+    [2.5, '2.50'],
+  ])) {
+    spend = { usdLastHour: 0, limitUsd }
+    const { stdout } = await alice.run(['status'])
+    assert.ok(stdout.includes(`  spend:   0.00 of ${shown} USD in the last hour\n`), stdout)
+  }
+
+  spend = { usdLastHour: 0.42, limitUsd: null, estimated: false }
+  assert.deepEqual((await statusJson()).spend, spend)
+  assert.ok((await alice.run(['status'])).stdout.includes('  spend:   0.42 USD in the last hour (no limit)\n'))
+})
+
+test('status warns about a limit that is not one', async () => {
+  await fakeNode(() => ({ ok: true, peers: [], spend: { usdLastHour: 0.42, limitUsd: null } }))
+  const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(alice.root))
+  writeMarker(alice.root, { ...marker, maxUsdPerHour: '5' })
+  const warning = 'maxUsdPerHour is not a number greater than 0; questions are being declined'
+  assert.deepEqual((await statusJson()).warnings, [warning])
+  const { stdout } = await alice.run(['status'])
+  assert.ok(stdout.includes(`\n  warning: ${warning}\n  spend:   0.42 USD in the last hour (invalid limit)\n`), stdout)
 })
 
 test('status warns about each exclude entry that cannot be applied', async () => {
@@ -698,6 +730,11 @@ test('status --json reflects linked, online, peers; reports offline (not a hang)
 
 test('the wait flags return as soon as they are met and never fail on timeout', async () => {
   assert.deepEqual((await statusJson('--wait-online', '300')).node, NODE_OFFLINE)
+  // Without a node there is nobody to wait for.
+  const startedAt = performance.now()
+  assert.deepEqual((await statusJson('--wait-online', '100', '--wait-peers', '60000')).node, NODE_OFFLINE)
+  assert.deepEqual((await statusJson('--wait-peers', '60000')).node, NODE_OFFLINE)
+  assert.ok(performance.now() - startedAt < 10_000)
   const waiting = statusJson('--wait-online', '10000', '--wait-peers', '10000')
   await startAlice()
   await startAlice(sandbox.harness('Bob'))

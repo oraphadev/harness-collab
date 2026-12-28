@@ -9,7 +9,7 @@ Everyone who holds the invite code is a full member. The design assumes a team w
 ## What a peer can do
 
 - **Ask questions.** A read-only agent on your machine answers them from the files in your harness directory. If Claude Code keeps automatic memory for the project, in `~/.claude/projects/<project>/memory`, the agent reads that too, although it is outside the directory.
-- **Use some of your Claude usage**, within the [limits below](#known-limits).
+- **Use your Claude usage.** There is no spending limit [unless you set one](#known-limits).
 - **See your network presence:** the name you chose, which only members receive, your public key and its fingerprint, when you are online, your IP address, and how long each of your answers took and what it cost.
 - **Read your questions.** Each one goes to every member online, after the [filter](#known-limits).
 
@@ -92,15 +92,23 @@ What the responder may read matters more than the filter. Exclude what should no
 
 **Symbolic links are verified only in part.** An end-to-end test puts two links in the harness, one to a file and one to a directory outside it, and asks for the content by the path of the links. Both reads were denied, and nothing of the content came back. A link to a file inside the harness that the deny list covers, under a name that it does not cover, has not been tested.
 
-**The invite code is the only credential.** Whoever holds it is a full member. In 0.1.0 it cannot be rotated, and a member cannot be removed. If it leaks, every member runs `/harness-collab:disconnect`, and one creates a new network and shares the new code. When an agent shows or receives the code, it is also in the transcript of that session.
+**The invite code is the only credential.** Whoever holds it is a full member. In 0.2.0 it cannot be rotated, and a member cannot be removed. If it leaks, every member runs `/harness-collab:disconnect`, and one creates a new network and shares the new code. When an agent shows or receives the code, it is also in the transcript of that session.
 
 **Names prove nothing.** Each member chooses a name, and two may use the same one. The identity is the key, shown as a short fingerprint in brackets. The fingerprint is only 32 bits of the key, so a member willing to spend computing effort can produce a key with the same one. `harness-collab status --json` shows the full public key of each member. Names are also shown to your agent at the start of each session. Their characters are restricted, but a name can still be a misleading phrase.
 
 **The new member mark is a hint.** It means that your node first saw that key in the last 7 days. Going offline and coming back does not reset it. It appears on everyone when you have just joined, on a member who left and joined again, because that creates a new identity, and on one who was forgotten after 30 days without contact. The list of known members also has a limit. It holds up to 500: when it is full, a new member takes the place of the one seen longest ago that is not online, and that one returns marked as new. Someone with the invite code could cause this on purpose by joining with many identities. That is one more reason to act on fingerprints, not on the mark alone. The sign to act on is a fingerprint that nobody in your team recognizes. Each member can read their own with `harness-collab whoami`.
 
-**Members can spend your Claude usage.** Three limits apply: a cap of 0.60 USD per answer, 20 questions per peer per hour, and a bound of 3.00 USD per hour for all peers together. New identities get around the second limit, but not the third. A run may start just below the bound, so the most is about 3.60 USD in any hour, far above the cost we measured. A run that reports no cost counts as a full 0.60, and `harness-collab status` then says that the total includes estimates.
+**Members can spend your Claude usage, with no limit by default.** While you are online, anyone who holds the invite code can make your machine run `claude` on your account, again and again. Without a spending limit, only this bounds it:
 
-One member can use up the whole bound, and then everyone is declined until the last hour is below it again. The count is kept in memory, so restarting the node resets it. `harness-collab status` shows it. To stop at once, close the responsible session or disconnect.
+- your machine writes one answer at a time, with up to 3 questions waiting;
+- a run is stopped after 120 seconds;
+- the limit of 20 questions per peer per hour. It holds back a colleague whose agent asks too much, not somebody hostile: a new identity costs nothing, and each one gets its own 20.
+
+So a hostile holder of the code can keep your machine answering for as long as you are online. **Set a limit if the code is shared beyond people you trust:** `harness-collab limit <amount>`, or `/harness-collab:connect --max-usd-per-hour <amount>`. It counts all peers together, so new identities do not get around it.
+
+With a limit, questions are declined once the last 60 minutes have cost that much, and each run gets only what is left as its budget. The count is exact for runs that report their cost. How close to its budget Claude Code stops a run was not measured. A run that is killed at the timeout, or that reports no cost, counts as 0.60 USD. That is an estimate, and can be lower than what the run really cost, so with such runs the real total can pass the limit, and by more with a costly `model`. `harness-collab status` says when the total includes estimates. A `maxUsdPerHour` that is not a number greater than 0 stops all answers until you fix it.
+
+One member can use up the whole limit, and then everyone is declined until the last hour is below it again. The count is kept in memory, so restarting the node resets it. `harness-collab status` shows it, with or without a limit. To stop at once, close the responsible session or disconnect.
 
 **Strangers can be a nuisance.** The discovery network sees the topic of your network and the IP addresses that announce it. Someone who learns the topic, without the invite code, can observe that a node exists at an IP address, with its public key, and when it is online. They cannot learn the owner name, which is sent only to a peer that has proved it holds the code. They can connect to every node that is online, and so learn their public keys and IP addresses, which can include addresses on their local networks, and roughly how many are online. They cannot ask, answer, or see questions or answers. They cannot get any member's name, or anything about members who are offline, except that the discovery network may still list the public key of one that went offline shortly before.
 
@@ -108,7 +116,7 @@ They can also connect and occupy the 16 places for connections that have not com
 
 **Some worktrees are separate harnesses.** A linked worktree of a bare repository, or of one created with `--separate-git-dir`, resolves to itself. The link and the exclusions of another worktree do not apply to it.
 
-**The node lives only as long as the processes above it.** It stops when any of them exits: the shell that runs it, the Claude Code process, or one of the parents of Claude Code. If Claude Code is killed in the first moment after the node starts, before the node has read its chain of parent processes, the node can be left running, and `harness-collab status` shows it online until you run `/harness-collab:disconnect`, end its process or restart the machine. If a program that launched Claude Code exits while Claude Code keeps running, the node stops, and the harness stays offline until you run `/harness-collab:start` again. If `ps` fails when the node starts, it watches only its direct parent and logs `ancestors-unknown`, so both cases can differ.
+**The node lives only as long as the processes above it.** It stops when any of them exits: the shell that runs it, the Claude Code process, or one of the parents of Claude Code. If Claude Code is killed in the first moment after the node starts, before the node has read its chain of parent processes, the node can be left running, and `harness-collab status` shows it online until you run `/harness-collab:disconnect`, end its process or restart the machine. If a program that launched Claude Code exits while Claude Code keeps running, the node stops, and the harness stays offline until you run `/harness-collab:connect` again. If `ps` fails when the node starts, it watches only its direct parent and logs `ancestors-unknown`, so both cases can differ.
 
 **The log is plain text.** Questions, as they were sent and received, are kept in full on your disk, in a file only your user can read, until you disconnect.
 
@@ -129,7 +137,7 @@ They can also connect and occupy the 16 places for connections that have not com
 | Reading a sensitive file | Default deny list, plus your exclusions. An exclusion that cannot be applied stops all answers. |
 | Someone with the code posing as a member | A new key shows up as a new member with its own fingerprint, even under a known name. |
 | A leaked invite code | Create a new network. The log records the members that connected while you were online. |
-| Excessive use | A cap per answer, an hourly limit per peer, an hourly bound for all peers, one responder at a time and a short queue. |
+| Excessive use | One responder at a time, a short queue, a timeout and an hourly limit per peer, which new identities get around. No spending limit by default: the owner can [set one](#known-limits) for all peers together. |
 | Eavesdropping | Connections are encrypted end to end, and the peer's key is authenticated. |
 | Replaying a proof of membership | Each proof is valid for one connection and one sender. |
 | Malformed or oversized messages | They are checked at one place, and end the connection. |

@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-28
+
+### Changed
+
+- `/harness-collab:start` only creates the network and shows its invite code. It no longer goes online, so creating a network does not make your session answer questions.
+- `/harness-collab:connect` is the one command that goes online. In a harness that is already linked it needs no invite code, so it is also what you run in each new session.
+- There is no spending limit by default. The cap per answer and the bound per hour are gone, so what answering uses is limited only if you set a limit. The other limits stay: questions per member per hour, one answer at a time, a short queue, and the time an answer may take.
+- `harness-collab status` says whether there is a limit next to what answering has cost. In `--json`, `spend.limitUsd` is `null` when there is none.
+- `harness-collab status --wait-peers` no longer waits while the node is offline, so a node that failed to start is noticed sooner.
+
+### Added
+
+- An optional limit on what answering may cost per hour, for all members together. Set it with `harness-collab limit <amount>`, remove it with `harness-collab limit off`, and see it with `harness-collab limit`. It applies from the next question, with no restart.
+- `/harness-collab:connect --max-usd-per-hour <amount>` sets the same limit as you go online.
+- The limit is the field `maxUsdPerHour` in `.claude/harness-collab.local.json`. If the value is not a number greater than 0, your harness answers nobody until you fix it, and `status` and `doctor` say so.
+
 ## [0.1.0] - 2026-12-28
 
 First release.
@@ -30,4 +46,5 @@ First release.
 - An invite code cannot be rotated, and a member cannot be removed from a network.
 - Windows is not supported.
 
+[0.2.0]: https://github.com/oraphadev/harness-collab/releases/tag/harness-collab--v0.2.0
 [0.1.0]: https://github.com/oraphadev/harness-collab/releases/tag/harness-collab--v0.1.0

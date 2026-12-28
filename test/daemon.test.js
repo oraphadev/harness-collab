@@ -164,7 +164,7 @@ test('status over IPC describes the node', async () => {
     sessionId: 's1',
     network: alice.network,
     owner: 'Alice',
-    spend: { usdLastHour: 0, limitUsd: 3, estimated: false },
+    spend: { usdLastHour: 0, limitUsd: null, estimated: false },
   })
   assert.ok(Date.parse(startedAt) <= Date.now())
   assert.equal(peers[0].publicKey, bob.publicKey)
@@ -285,12 +285,15 @@ test('a question that grows over the limit when filtered is still sent', async (
   assert.equal((await ask(alice, 'pwd:x')).shortened, false)
 })
 
-test('an exclude entry that cannot be applied declines the question without starting the responder', async () => {
+/** Alice and Bob online, where Bob's `claude` is a script that writes its arguments to the file `ran`. */
+async function pairWithClaude() {
   const bin = join(sandbox.base, 'bin')
   const ran = join(sandbox.base, 'ran')
   const result = { type: 'result', subtype: 'success', result: 'from claude', total_cost_usd: 0.02, num_turns: 1 }
   mkdirSync(bin)
-  writeFileSync(join(bin, 'claude'), `#!/bin/sh\n: > '${ran}'\necho '${JSON.stringify(result)}'\n`, { mode: 0o755 })
+  writeFileSync(join(bin, 'claude'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${ran}'\necho '${JSON.stringify(result)}'\n`, {
+    mode: 0o755,
+  })
   const alice = sandbox.harness('Alice')
   const bob = sandbox.harness('Bob')
   bob.env.PATH = `${bin}:${bob.env.PATH}`
@@ -298,7 +301,50 @@ test('an exclude entry that cannot be applied declines the question without star
   await online(bob, { responder: runResponder })
   await until(async () => (await peerCount(alice)) === 1 && (await peerCount(bob)) === 1)
   const marker = /** @type {import('../plugin/src/state.js').Marker} */ (readMarker(bob.root))
+  return { alice, bob, marker, ran }
+}
 
+test('a limit in the marker applies to the next question, and one that is invalid declines it', async () => {
+  const { alice, bob, marker, ran } = await pairWithClaude()
+  const spend = async () => (await request(bob, { op: 'status' })).spend
+  /** @returns {Promise<[string, string | undefined]>} */
+  const outcome = async () => {
+    const [{ status, reason }] = (await ask(alice)).results
+    return [status, reason]
+  }
+  const budget = () => {
+    const args = readFileSync(ran, 'utf8').split('\n')
+    rmSync(ran)
+    return args.includes('--max-budget-usd') ? args[args.indexOf('--max-budget-usd') + 1] : null
+  }
+  assert.deepEqual(await outcome(), ['answered', undefined])
+  assert.equal(budget(), null)
+
+  assert.equal((await bob.run(['limit', '0.05'])).status, 0)
+  assert.deepEqual(await spend(), { usdLastHour: 0.02, limitUsd: 0.05, estimated: false })
+  assert.deepEqual(await outcome(), ['answered', undefined])
+  assert.equal(budget(), '0.03')
+
+  for (const maxUsdPerHour of ['0.05', 0, null]) {
+    writeMarker(bob.root, { ...marker, maxUsdPerHour })
+    assert.deepEqual(await outcome(), ['declined', 'responder_error'])
+  }
+  assert.equal(existsSync(ran), false)
+  assert.equal(bob.logs().filter(({ event }) => event === 'limit-invalid').length, 3)
+
+  assert.equal((await bob.run(['limit', '0.04'])).status, 0)
+  assert.deepEqual(await outcome(), ['declined', 'rate_limited'])
+  assert.equal(existsSync(ran), false)
+  assert.equal(bob.logs().filter(({ event }) => event === 'spend-limit').length, 1)
+
+  assert.equal((await bob.run(['limit', 'off'])).status, 0)
+  assert.deepEqual(await outcome(), ['answered', undefined])
+  assert.equal(budget(), null)
+  assert.equal((await spend()).limitUsd, null)
+})
+
+test('an exclude entry that cannot be applied declines the question without starting the responder', async () => {
+  const { alice, bob, marker, ran } = await pairWithClaude()
   writeMarker(bob.root, { ...marker, exclude: ['notes/**', 'hidden-name).md'] })
   const [declined] = (await ask(alice)).results
   assert.deepEqual([declined.status, declined.reason], ['declined', 'responder_error'])

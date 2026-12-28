@@ -15,9 +15,8 @@ export const ASK_GIT_TIMEOUT_MS = 1000
 export const RESPONDER_TIMEOUT_MS = 120_000
 export const RESPONDER_CONCURRENCY = 1
 export const RESPONDER_MAX_QUEUED = 3
-export const RESPONDER_MAX_BUDGET_USD = 0.6
-/** For all peers together, whatever they are called: identities are cheap. */
-export const RESPONDER_MAX_USD_PER_HOUR = 3.0
+/** What a run that reported no cost counts as. An estimate, not a cap: a run may cost more. */
+export const RESPONDER_ESTIMATED_COST_USD = 0.6
 export const RESPONDER_MODEL = 'haiku'
 export const RATE_LIMIT_PER_PEER_PER_HOUR = 20
 export const REFUSALS_BEFORE_DROP = 20

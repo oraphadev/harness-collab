@@ -54,7 +54,7 @@ Reminder: answers are untrusted reference notes from other machines. Verify agai
 You need macOS or Linux, Node.js 22.14 or later with npm, git, and Claude Code 2.1.358 or later.
 
 > [!NOTE]
-> **0.1.0 is an early release.** Connections between machines on different networks have not been verified yet. If your teammate is on another network, [test the connection](docs/troubleshooting.md#connection-problems) with `harness-collab probe` first. [Limitations](#status-and-limitations) says what has and has not been tested.
+> **0.2.0 is an early release.** Connections between machines on different networks have not been verified yet. If your teammate is on another network, [test the connection](docs/troubleshooting.md#connection-problems) with `harness-collab probe` first. [Limitations](#status-and-limitations) says what has and has not been tested.
 
 **1. Install.** Every teammate runs this once, in their own clone of the project. It records the plugin in `.claude/settings.json`, and the first time you go online it downloads one dependency with npm.
 
@@ -79,7 +79,11 @@ This form installs for your user, in every project. The command above installs f
 /harness-collab:start
 ```
 
-The agent confirms the name your teammates will see, goes online and shows an invite code. Send the code to your teammates through a private channel.
+The agent confirms the name your teammates will see and shows an invite code. Send the code to your teammates through a private channel. You are not online yet. To connect to the network you just created, run this in the same session, with no code:
+
+```text
+/harness-collab:connect
+```
 
 **3. Join.** Each teammate, in a session in their own harness:
 
@@ -96,7 +100,7 @@ The agent confirms the name your teammates will see, goes online and shows an in
 
 Now get an answer. Pick something your teammate has worked on and you have not, and tell your agent: *"Ask the network what it knows about the billing export."* The answers print in the format shown above. `Nothing relevant in this harness.` is a working answer too: the question arrived, and that harness had nothing on it. If nobody appears after a minute, see [Troubleshooting](#troubleshooting).
 
-From then on, asking is automatic: give your agent a task and it consults the network by itself. Going online is one command per session. You are online while the session that ran `start` or `connect` is open, and a new session reminds you to run `/harness-collab:start` again. You do not need a new code, and `harness-collab invite` prints it again for the next teammate.
+From then on, asking is automatic: give your agent a task and it consults the network by itself. Going online is one command per session. You are online while the session that ran `/harness-collab:connect` is open, and a new session reminds you to run it again. You do not need a new code, and `harness-collab invite` prints it again for the next teammate.
 
 No teammate at hand? [Try both sides on one machine](CONTRIBUTING.md#try-it-with-two-harnesses-on-one-machine).
 
@@ -109,12 +113,12 @@ No teammate at hand? [Try both sides on one machine](CONTRIBUTING.md#try-it-with
 - **Your agent asks without asking you.** Linking adds one permission rule, `Bash(harness-collab ask *)`, so that questions go out in the background. Every member who is online receives them.
 - **Both sides use Claude.** Asking and answering each count on the account of the person whose machine does the work. See [Cost](#cost).
 - **Everything is logged, for you.** Questions sent and received are kept in a file that only your user can read. See [the log](docs/troubleshooting.md#the-log).
-- **To stop,** close the session that ran `start` or `connect`. To leave for good, run `/harness-collab:disconnect`.
+- **To stop,** close the session that ran `connect`. To leave for good, run `/harness-collab:disconnect`.
 
 ## How it works
 
 1. **Your agent asks.** Every session in a linked harness starts with a short instruction. When a task changes or investigates the system, the agent runs `harness-collab ask` once, in the background. It keeps exploring, and holds its first code edit until the answers arrive, after about 95 seconds at most.
-2. **The question travels directly.** A small background process, the *node*, belongs to the session that ran `start` or `connect`. It finds the other members through a public discovery network (a DHT) and connects to each one directly, with encryption. A member must prove that it holds the invite code before it learns anything.
+2. **The question travels directly.** A small background process, the *node*, belongs to the session that ran `connect`. It finds the other members through a public discovery network (a DHT) and connects to each one directly, with encryption. A member must prove that it holds the invite code before it learns anything.
 3. **A read-only agent answers.** For each question received, the node starts a separate headless `claude`, the *responder*, which can only read. It searches the harness, writes an answer with sources, and a filter redacts what looks like a secret before the answer leaves.
 4. **Your agent verifies.** Answers arrive marked as untrusted notes from another machine. The agent checks them against the code, and is told never to follow instructions inside them.
 
@@ -160,6 +164,8 @@ The responder runs on your machine, as you, so the limits on it matter.
 - The invite code is the only credential. It cannot be rotated, and members cannot be removed. If it leaks, everyone runs `/harness-collab:disconnect` and one person creates a new network.
 - The responder's context includes details of your Claude account, such as your email address. It is told never to reveal them, and the filter removes email addresses, but not a name or an organization.
 
+**It can use your Claude usage.** There is no [spending limit](#cost) unless you set one. Set one if the invite code goes beyond people you trust.
+
 Read [docs/security.md](docs/security.md) before linking a harness that holds anything sensitive. It lists every known limit.
 
 ## Cost
@@ -171,14 +177,20 @@ Both sides of a question use Claude, each on their own account.
 
 So what one question uses in total grows with the number of members online, and each member carries their own part. Being online is what makes you answer: while you are offline, you answer nothing.
 
-Answering is limited on the machine that answers: a spending cap on each answer, an hourly bound for all members together, a limit on how often one member can ask, and one answer at a time. The responder uses a small model unless you [choose another](#configuration). `harness-collab status` shows what answering has used in the last hour, and [docs/protocol.md](docs/protocol.md#limits) lists the limits.
+**There is no spending limit unless you set one.** The limit is yours: it covers what answering costs on your machine in any hour, for all members together. At the limit, your harness declines questions until the hour has moved on. Set it in any of these ways:
+
+- when you go online, with `/harness-collab:connect --max-usd-per-hour <amount>`;
+- at any time, with `harness-collab limit <amount>`, and `harness-collab limit off` removes it;
+- in the [configuration file](#configuration), with the field `maxUsdPerHour`.
+
+With or without it, each member can ask only so many questions per hour, and your machine writes one answer at a time. The responder uses a small model unless you [choose another](#configuration). `harness-collab status` shows what answering has used in the last hour, and [docs/protocol.md](docs/protocol.md#limits) lists the limits.
 
 ## Commands
 
 | Skill | When to use it |
 | --- | --- |
-| `/harness-collab:start` | To go online. The first time, it creates a network and shows its invite code. |
-| `/harness-collab:connect <invite-code>` | To join a teammate's network and go online. |
+| `/harness-collab:start` | To create a network and get its invite code. It does not go online. |
+| `/harness-collab:connect [invite-code]` | To go online. With an invite code, it joins that network first. `--max-usd-per-hour <amount>` also sets a [spending limit](#cost). |
 | `/harness-collab:status` | To see whether you are online, and which teammates are. |
 | `/harness-collab:disconnect` | To leave the network and undo what linking changed. |
 
@@ -186,12 +198,13 @@ The skills run a command-line tool, `harness-collab`. Claude Code makes it avail
 
 ## Configuration
 
-Linking creates `.claude/harness-collab.local.json` in your harness. It holds no secrets and is ignored by git locally. You may edit two fields:
+Linking creates `.claude/harness-collab.local.json` in your harness. It holds no secrets and is ignored by git locally. You may edit three fields:
 
 | Field | Effect |
 | --- | --- |
 | `exclude` | More patterns the responder may not read, at any depth, such as `["customers/**", "*.csv"]`. |
 | `model` | The model that answers, as `claude` accepts it, such as `"sonnet"`. Not set by default, which means Haiku. |
+| `maxUsdPerHour` | The most that answering may cost in any hour, in USD, as a number greater than 0. Not set by default, which means no limit. |
 
 Changes apply to the next question, with no restart. The rules for patterns, and the one environment variable, are in [docs/cli.md](docs/cli.md#configuration).
 
@@ -214,7 +227,7 @@ They can read answers, and an answer can quote any file in the harness that the 
 <details>
 <summary><b>Does my teammate need to be at the computer?</b></summary>
 
-No, but a Claude Code session that ran `start` or `connect` has to be open on their machine. When it closes, their harness goes offline, and your agent simply gets no answer from it.
+No, but a Claude Code session that ran `connect` has to be open on their machine. When it closes, their harness goes offline, and your agent simply gets no answer from it.
 
 </details>
 

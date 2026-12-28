@@ -36,6 +36,7 @@ const COMMANDS = {
   ask: () => import('./commands/ask.js'),
   status: () => import('./commands/status.js'),
   invite: () => import('./commands/invite.js'),
+  limit: () => import('./commands/limit.js'),
   whoami: () => import('./commands/whoami.js'),
   doctor: () => import('./commands/doctor.js'),
   probe: () => import('./commands/probe.js'),

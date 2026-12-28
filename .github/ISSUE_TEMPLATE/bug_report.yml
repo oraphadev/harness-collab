@@ -20,7 +20,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run /harness-collab:start
+        1. Run /harness-collab:connect
         2. ...
     validations:
       required: true

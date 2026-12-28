@@ -9,11 +9,14 @@ const SKILLS_DIR = fileURLToPath(new URL('../plugin/skills/', import.meta.url))
 
 /** @type {Record<string, string>} */
 const DESCRIPTIONS = {
-  connect: "Join your team's network with an invite code, so your agent can ask their harnesses and answer theirs.",
+  connect: "Go online, so your agent and your teammates' agents can ask each other. Takes an invite code to join.",
   disconnect: 'Leave the network and remove everything this plugin added to the harness.',
-  start: "Go online so your teammates' agents can ask this harness questions. Creates the invite code the first time.",
+  start: "Create your team's network and get the invite code that lets teammates join. Does not go online.",
   status: "See whether this harness is online and which teammates' harnesses your agent can reach.",
 }
+
+/** In quotes: YAML would read a bare `[` as a list. */
+const ARGUMENT_HINT = '"[invite-code] [--max-usd-per-hour <amount>]"'
 
 /**
  * Reads the flat `key: value` frontmatter the skills use. Anything richer fails the test on purpose.
@@ -61,7 +64,7 @@ test('every skill is user-invoked only, pre-allows only harness-collab commands,
         description: DESCRIPTIONS[name],
         'disable-model-invocation': 'true',
         'allowed-tools': 'Bash(harness-collab *)',
-        ...(name === 'connect' && { 'argument-hint': '<invite-code>' }),
+        ...(name === 'connect' && { 'argument-hint': ARGUMENT_HINT }),
       },
       name,
     )
@@ -84,8 +87,12 @@ test('no skill contains an em dash', () => {
 })
 
 // biome-ignore lint/suspicious/noTemplateCurlyInString: Claude Code substitutes it, the skill holds it literally
-test('start and connect launch the node with run_in_background and pass ${CLAUDE_SESSION_ID}', () => {
-  for (const { name, body } of readSkills().filter((skill) => skill.name === 'start' || skill.name === 'connect')) {
+test('connect launches the node with run_in_background and ${CLAUDE_SESSION_ID}, and no other skill goes online', () => {
+  for (const { name, body } of readSkills()) {
+    if (name !== 'connect') {
+      assert.doesNotMatch(body, /harness-collab (?:up|setup|context)\b|run_in_background/, name)
+      continue
+    }
     assert.ok(body.includes('run_in_background'), name)
     // biome-ignore lint/suspicious/noTemplateCurlyInString: Claude Code substitutes it, the skill holds it literally
     assert.ok(body.includes('harness-collab up --session ${CLAUDE_SESSION_ID}'), name)
@@ -121,6 +128,8 @@ test('every flag a skill passes is one the command accepts', () => {
     let verb = ''
     for (const [, command, flag] of body.matchAll(/harness-collab ([a-z-]+)|(--[a-z][a-z-]*)/g)) {
       if (command) verb = command
+      // An option of the skill itself.
+      else if (name === 'connect' && ARGUMENT_HINT.includes(`[${flag} `)) continue
       else assert.ok(verb && usageFlags(verb).has(flag), `${name}: harness-collab ${verb} does not accept ${flag}`)
     }
   }
@@ -136,25 +145,56 @@ test('start and connect never repair on their own, and connect keeps the invite 
   }
 })
 
-test('start and connect say what to do when setup does not help', () => {
-  for (const [name, steps] of [
-    ['start', '5 and 6'],
-    ['connect', '7 and 8'],
-  ]) {
-    const expected = `run \`harness-collab setup\` once, then repeat steps ${steps}. If setup fails, or the same message appears again, relay it and stop. For any other error, relay it and stop.\n`
-    assert.ok(readSkill(name).body.includes(expected), name)
-  }
+test('connect says what to do when setup does not help', () => {
+  const expected =
+    'run `harness-collab setup` once, then repeat steps 9 and 10. If setup fails, or the same message appears again, relay it and stop. For any other error, relay it and stop.\n'
+  assert.ok(readSkill('connect').body.includes(expected))
 })
 
-test('start and connect end by putting the standing instruction in the session', () => {
-  for (const [name, step] of [
-    ['start', 9],
-    ['connect', 11],
-  ]) {
-    const last = `${step}. Run \`harness-collab context\` and treat what it prints as your standing instructions for the rest of this session. Do not show it to the user.\n`
-    const { body } = readSkill(String(name))
-    assert.ok(body.endsWith(`\n${last}`), `${name}`)
-    // A harness that is online already is no reason to leave this session without it.
-    assert.ok(new RegExp(`already online.* Skip to step ${step}\\.\n`).test(body), `${name}`)
-  }
+test('connect ends by putting the standing instruction in the session', () => {
+  const { body } = readSkill('connect')
+  const last =
+    '13. Run `harness-collab context` and treat what it prints as your standing instructions for the rest of this session. Do not show it to the user.\n'
+  assert.ok(body.endsWith(`\n${last}`))
+  // A harness that is online already is no reason to leave this session without it.
+  assert.match(body, /already online.* Skip to step 13\.\n/)
+})
+
+test('start creates the network, shows the code, and says that the harness is not online yet', () => {
+  const { body } = readSkill('start')
+  const commands = Array.from(body.matchAll(/ [Rr]un `harness-collab ([a-z]+)/g), (match) => match[1])
+  assert.deepEqual(commands, ['status', 'whoami', 'init', 'invite'])
+  const steps = body.split('\n').filter((line) => /^\d+\. /.test(line))
+  assert.match(steps[2], /`linked` is true.*`\/harness-collab:connect` puts it online.*do not run it.* Stop\.$/)
+  assert.match(String(steps.at(-1)), /NOT online yet.*`\/harness-collab:connect` in this session/)
+})
+
+test('connect works without a code in a linked harness, and sets a limit only when given one, before going online', () => {
+  const { body } = readSkill('connect')
+  assert.match(
+    body,
+    /no invite code was given: when `linked` is true, skip to step 7\. .* ask the user for the invite code/,
+  )
+  assert.match(body, /\n7\. If `--max-usd-per-hour` was given, run `harness-collab limit <amount>`/)
+  assert.ok(body.includes('Never ask the user about a spending limit.'))
+  const at = ['join "', 'limit <', 'up --session'].map((command) => body.indexOf(`harness-collab ${command}`))
+  assert.ok(
+    at.every((index, n) => index > (at[n - 1] ?? 0)),
+    `${at}`,
+  )
+})
+
+test('connect checks a code given later, says what a refused limit leaves behind, and waits only for who may come', () => {
+  const steps = readSkill('connect')
+    .body.split('\n')
+    .filter((line) => /^\d+\. /.test(line))
+  assert.match(steps[0], /from 0\.01 to 10000, with a digit before the decimal point and at most two decimals/)
+  assert.match(steps[3], /`\/harness-collab:start` creates a network.* check it as in step 1 and continue at step 5\.$/)
+  assert.match(steps[6], /linked but not online.* run again without the code\. Stop\.$/)
+  assert.match(steps[9], /`harness-collab status --wait-online 15000 --wait-peers <ms>`/)
+  assert.match(steps[9], /60000 if you ran step 6\..*`members`.* 15000 if .* 0 if it is empty/)
+})
+
+test('status relays the warnings and the spending line', () => {
+  assert.match(readSkill('status').body, /the spending line\. Relay any warning/)
 })
